@@ -545,3 +545,15 @@ test('review fixes: update dismissal, empty profile file, Steam method and space
   assert.throws(() => plan(inst, 'steam', { startupArgs: campaignLoadArgs('Reikland_Quick Save.1.save') }), /spaces/);
   assert.ok(plan(inst, 'steam', { startupArgs: campaignLoadArgs('Reikland_Auto-save.1.save') }));
 });
+
+test('Proton launch tells Proton the library folders, so it maps drive S:', () => {
+  const { plan } = require('../src/core/launcher');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-proton-'));
+  fs.writeFileSync(path.join(dir, 'proton'), '#!/bin/sh\n');
+  const lib = '/home/u/.local/share/Steam';
+  const p = plan({ gameDir: `${lib}/steamapps/common/Total War WARHAMMER III`, exe: 'x', library: lib, steamRoot: lib, protonDir: dir, prefixDir: '/p' }, 'proton');
+  assert.equal(p.env.STEAM_COMPAT_LIBRARY_PATHS, `${lib}/steamapps`);
+  // Proton's own test: a library path that is part of the install path
+  assert.ok(p.env.STEAM_COMPAT_LIBRARY_PATHS.split(':').some((l) => p.env.STEAM_COMPAT_INSTALL_PATH.includes(l)));
+  fs.rmSync(dir, { recursive: true });
+});

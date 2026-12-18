@@ -84,6 +84,13 @@ function campaignLoadArgs(saveFile) {
   return ['game_startup_mode', 'campaign_load', name, ';'];
 }
 
+/** The steamapps folders of the Steam libraries, colon-separated, the game's own library first. */
+function libraryPaths(install) {
+  const libs = [install.library, ...(install.libraries || []), install.steamRoot].filter(Boolean);
+  const out = [...new Set(libs.map((l) => path.join(l, 'steamapps')))];
+  return out.join(':');
+}
+
 function plan(install, method, { startupArgs = [] } = {}) {
   const notes = [];
   if (!install.gameDir) throw new Error('Game folder not found');
@@ -107,6 +114,10 @@ function plan(install, method, { startupArgs = [] } = {}) {
     STEAM_COMPAT_DATA_PATH: install.prefixDir,
     STEAM_COMPAT_CLIENT_INSTALL_PATH: install.steamRoot,
     STEAM_COMPAT_INSTALL_PATH: install.gameDir,
+    // As Steam does: Proton maps the game's library to drive S: only when it knows the library folders,
+    // and removes an existing S: when it does not. used_mods.txt points at S:/steamapps/workshop/...,
+    // so without this the game finds none of the Workshop mods.
+    STEAM_COMPAT_LIBRARY_PATHS: libraryPaths(install),
     STEAM_COMPAT_APP_ID: APP_ID,
     SteamAppId: APP_ID,
     SteamGameId: APP_ID,
