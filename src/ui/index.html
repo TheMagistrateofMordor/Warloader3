@@ -58,7 +58,8 @@
         <li><button class="nav" data-view="issues"><span class="num">02</span> Issues <span class="badge" id="navIssuesCount"></span></button></li>
         <li><button class="nav" data-view="conflicts"><span class="num">03</span> Conflicts <span class="badge" id="navConflictsCount"></span></button></li>
         <li><button class="nav" data-view="crash"><span class="num">04</span> Crash hunt <span class="badge" id="navCrashBadge"></span></button></li>
-        <li><button class="nav" data-view="settings"><span class="num">05</span> Settings</button></li>
+        <li><button class="nav" data-view="history"><span class="num">05</span> History &amp; saves</button></li>
+        <li><button class="nav" data-view="settings"><span class="num">06</span> Settings</button></li>
       </ul>
 
       <div class="filters" id="filters">
@@ -200,11 +201,28 @@
         <div id="crashList" class="crashes"></div>
       </section>
 
-      <!-- 05 · Settings -->
+      <!-- 05 · History & saves -->
+      <section class="view" id="view-history" hidden>
+        <div class="view-head">
+          <div>
+            <p class="eyebrow">05 · History &amp; saves</p>
+            <h1>The <span class="serif">archives.</span></h1>
+          </div>
+          <div class="summary" id="historySummary"></div>
+        </div>
+        <h2 class="section-title">Mod lists <span class="eyebrow" id="historyCount"></span></h2>
+        <p class="lede">Every time Warloader3 writes <span class="mono">used_mods.txt</span>, the previous version is kept. Compare a version with your current profile, take it back as a new profile, or write it back as it was.</p>
+        <div id="historyList" class="history"></div>
+        <h2 class="section-title">Save games</h2>
+        <p class="lede" id="savesLede"></p>
+        <div id="savesBody"></div>
+      </section>
+
+      <!-- 06 · Settings -->
       <section class="view" id="view-settings" hidden>
         <div class="view-head">
           <div>
-            <p class="eyebrow">05 · Settings</p>
+            <p class="eyebrow">06 · Settings</p>
             <h1>The <span class="serif">war room.</span></h1>
           </div>
         </div>

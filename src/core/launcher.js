@@ -12,6 +12,31 @@ const MOD_ARG = 'used_mods.txt;';
 const STEAM_LAUNCH_OPTION =
   `bash -c 'a=("$@"); for i in "\${!a[@]}"; do case "\${a[$i]}" in *[Ll]auncher.exe|*twmm.exe) a[$i]="\${a[$i]%/*/*}/Warhammer3.exe";; esac; done; exec "\${a[@]}" "${MOD_ARG}"' -- %command%`;
 
+/**
+ * The environment for the game (and for Steam when we start it), without what Electron and an AppImage add
+ * for themselves. An AppImage puts its own library folder in LD_LIBRARY_PATH; Proton and Wine must not load
+ * those libraries, and the mount disappears when Warloader3 closes.
+ */
+function cleanEnv(base = process.env) {
+  const env = { ...base };
+  const appdir = env.APPDIR;
+  for (const k of Object.keys(env)) {
+    if (/^(APPDIR|APPIMAGE|ARGV0|OWD|APPIMAGE_.*|ELECTRON_.*|CHROME_DESKTOP|GIO_LAUNCHED_DESKTOP_FILE.*)$/.test(k)) delete env[k];
+  }
+  if (env.ORIGINAL_XDG_CURRENT_DESKTOP) {
+    env.XDG_CURRENT_DESKTOP = env.ORIGINAL_XDG_CURRENT_DESKTOP; // Electron changes it for itself
+    delete env.ORIGINAL_XDG_CURRENT_DESKTOP;
+  }
+  const isOurs = (dir) => !dir || (appdir && dir.startsWith(appdir)) || /\/\.mount_[^/]+/.test(dir);
+  for (const k of ['PATH', 'LD_LIBRARY_PATH', 'XDG_DATA_DIRS', 'GSETTINGS_SCHEMA_DIR', 'PYTHONPATH', 'PERLLIB', 'QT_PLUGIN_PATH']) {
+    if (env[k] == null) continue;
+    const kept = env[k].split(':').filter((d) => !isOurs(d));
+    if (kept.length) env[k] = kept.join(':');
+    else delete env[k];
+  }
+  return env;
+}
+
 function steamRunning() {
   if (process.platform === 'win32') {
     try {
@@ -55,10 +80,10 @@ function plan(install, method) {
   if (method === 'steam') {
     const steamCmd = process.platform === 'win32' ? path.join(install.steamRoot || 'C:\\Program Files (x86)\\Steam', 'steam.exe') : 'steam';
     notes.push('Steam starts the game with its own launch command. Set the launch option shown in Settings, otherwise CA\'s launcher starts and rewrites used_mods.txt.');
-    return { method, cmd: steamCmd, args: ['-applaunch', APP_ID, MOD_ARG], cwd: install.gameDir, env: process.env, notes };
+    return { method, cmd: steamCmd, args: ['-applaunch', APP_ID, MOD_ARG], cwd: install.gameDir, env: cleanEnv(), notes };
   }
   if (method === 'direct' || process.platform === 'win32') {
-    return { method: 'direct', cmd: install.exe, args: [MOD_ARG], cwd: install.gameDir, env: process.env, notes };
+    return { method: 'direct', cmd: install.exe, args: [MOD_ARG], cwd: install.gameDir, env: cleanEnv(), notes };
   }
   // Proton
   if (!install.protonDir) throw new Error(`No Proton found for the game (compat tool: ${install.compatTool || 'none set'}). Pick one for the game in Steam, or use the Steam launch method.`);
@@ -66,7 +91,7 @@ function plan(install, method) {
   const proton = path.join(install.protonDir, 'proton');
   if (!fs.existsSync(proton)) throw new Error(`${proton} does not exist`);
   const env = {
-    ...process.env,
+    ...cleanEnv(),
     STEAM_COMPAT_DATA_PATH: install.prefixDir,
     STEAM_COMPAT_CLIENT_INSTALL_PATH: install.steamRoot,
     STEAM_COMPAT_INSTALL_PATH: install.gameDir,
@@ -74,9 +99,6 @@ function plan(install, method) {
     SteamAppId: APP_ID,
     SteamGameId: APP_ID,
   };
-  // Electron sets these for itself; the game must not inherit them.
-  delete env.ELECTRON_RUN_AS_NODE;
-  delete env.ELECTRON_NO_ATTACH_CONSOLE;
   return { method: 'proton', cmd: proton, args: ['waitforexitandrun', install.exe, MOD_ARG], cwd: install.gameDir, env, notes };
 }
 
@@ -103,4 +125,24 @@ function launch(install, method, { logFile, dryRun = false } = {}) {
   });
 }
 
-module.exports = { plan, launch, steamRunning, gameRunning, STEAM_LAUNCH_OPTION, MOD_ARG };
+/** Start the Steam client in the background and wait until it runs (and has had a moment to log in). */
+async function startSteam(install, { timeoutMs = 90000, settleMs = 10000, onStatus = () => {} } = {}) {
+  if (steamRunning()) return { started: false };
+  const cmd = process.platform === 'win32' ? path.join(install.steamRoot || 'C:\\Program Files (x86)\\Steam', 'steam.exe') : 'steam';
+  onStatus('Starting Steam…');
+  await new Promise((resolve, reject) => {
+    const child = spawn(cmd, ['-silent'], { detached: true, stdio: 'ignore', env: cleanEnv() });
+    child.once('error', (err) => reject(new Error(`Could not start Steam (${err.message}). Start it yourself, then launch again.`)));
+    child.once('spawn', () => { child.unref(); resolve(); });
+  });
+  const until = Date.now() + timeoutMs;
+  while (!steamRunning()) {
+    if (Date.now() > until) throw new Error('Steam did not start within 90 seconds. Start it yourself, then launch again.');
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  onStatus('Steam is running; waiting for it to sign in…');
+  await new Promise((r) => setTimeout(r, settleMs));
+  return { started: true };
+}
+
+module.exports = { cleanEnv, startSteam, plan, launch, steamRunning, gameRunning, STEAM_LAUNCH_OPTION, MOD_ARG };

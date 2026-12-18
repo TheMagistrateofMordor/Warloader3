@@ -295,7 +295,9 @@ function renderTopStatus() {
     <div class="stat"><span class="eyebrow">Errors</span><b class="${c.error ? 'err' : ''}">${c.error}</b></div>
     <div class="stat"><span class="eyebrow">Warnings</span><b class="${c.warn ? 'warn' : ''}">${c.warn}</b></div>`;
   const dirty = isDirty();
-  $('#saveBtn').disabled = !dirty;
+  $('#saveBtn').disabled = !dirty || !(S.state && S.state.ready);
+  $('#launchBtn').disabled = !(S.state && S.state.ready);
+  $('#launchBtn').title = S.state && S.state.ready ? '' : 'Warhammer III was not found. Set the game folder in Settings.';
   $('#saveBtn').classList.toggle('dirty', dirty);
   $('#undoBtn').disabled = !S.undo.length;
 }
@@ -310,7 +312,7 @@ function renderSidebarFoot() {
     const after = !st.history.lastSave || cr.time > st.history.lastSave.time;
     lines.push(`<span>Last crash dump: <b style="color:${after ? 'var(--err)' : 'inherit'}">${fmtAgo(cr.time)}</b></span>`);
   }
-  if (st.vanilla) lines.push(`<span>Scanned ${st.mods.length} mods + ${st.vanilla.packs} game packs in ${st.scanMs} ms</span>`);
+  if (st.vanilla && st.ready) lines.push(`<span>Scanned ${st.mods.length} mods + ${st.vanilla.packs} game packs in ${st.scanMs} ms</span>`);
   lines.push(`<span>Workshop data: <b>${st.workshopFetchedAt ? fmtAgo(st.workshopFetchedAt) : 'not fetched'}</b></span>`);
   $('#sidebarFoot').innerHTML = lines.join('');
 }
@@ -681,6 +683,10 @@ async function renderSettings() {
   const method = st.settings.launchMethod;
   const pathRow = (label, p) => `<dt>${label}</dt><dd class="${p ? '' : 'missing'}">${esc(p || 'not found')}</dd>`;
   $('#settingsBody').innerHTML = `
+    ${st.ready ? '' : `<div class="setup-banner">
+      <h3>Warhammer III was not <span class="serif">found.</span></h3>
+      <p>Warloader3 looks for Steam in the usual places (<span class="mono">~/.local/share/Steam</span>, <span class="mono">~/.steam/steam</span>, Flatpak) and for the game in every Steam library. Choose the folders below if yours are elsewhere, then <b>Save and rescan</b>.</p>
+    </div>`}
     <div class="card">
       <p class="eyebrow">Launch</p>
       <h3>How Warloader3 starts the game</h3>
@@ -717,8 +723,8 @@ async function renderSettings() {
         <button class="btn ghost sm" data-open="backupDir">Open backups</button>
       </div>
       <p class="eyebrow" style="margin-top:8px">Overrides (leave empty for auto-detect)</p>
-      <label class="muted">Steam folder<input type="text" id="ovSteam" value="${esc(st.settings.steamRoot)}" placeholder="${esc(inst.steamRoot || '')}"></label>
-      <label class="muted">Game folder<input type="text" id="ovGame" value="${esc(st.settings.gameDir)}" placeholder="${esc(inst.gameDir || '')}"></label>
+      <div class="pick-row"><label class="muted">Steam folder<input type="text" id="ovSteam" value="${esc(st.settings.steamRoot)}" placeholder="${esc(inst.steamRoot || '')}"></label><button class="btn ghost sm" data-pick="ovSteam">Browse…</button></div>
+      <div class="pick-row"><label class="muted">Game folder (contains Warhammer3.exe)<input type="text" id="ovGame" value="${esc(st.settings.gameDir)}" placeholder="${esc(inst.gameDir || '')}"></label><button class="btn ghost sm" data-pick="ovGame">Browse…</button></div>
       <div><button class="btn outline sm" id="saveOverrides">Save and rescan</button></div>
     </div>
 
@@ -731,10 +737,40 @@ async function renderSettings() {
     </div>
 
     <div class="card">
+      <p class="eyebrow">Safety</p>
+      <h3>Before the game starts</h3>
+      ${linux ? `<label class="check"><input type="checkbox" id="sSteam" ${st.settings.startSteam ? 'checked' : ''}> Start Steam first when it is not running (the game needs it; waits until it has signed in)</label>` : ''}
+      <label class="check"><input type="checkbox" id="sSaves" ${st.settings.backupSaves ? 'checked' : ''}> Back up the newest saves when the game starts with a different mod set than last time</label>
+      <p class="muted">Keep the <input class="num-input" type="number" min="1" max="20" id="sSaveCount" value="${st.settings.saveBackupCount}"> newest saves per backup, and the <input class="num-input" type="number" min="1" max="50" id="sSaveSets" value="${st.settings.saveBackupSets}"> newest backups. A save is about 20–25 MB. Backups are in <span class="mono">${esc(st.saveBackupDir)}</span>; see <a href="#" data-goto="history">History &amp; saves</a>.</p>
+    </div>
+
+    <div class="card">
       <p class="eyebrow">About</p>
       <h3>Warloader3 <span class="serif">v${esc(st.version)}</span></h3>
       <p>Not affiliated with Creative Assembly, SEGA or Games Workshop. Total War and Warhammer are trademarks of their respective owners.</p>
+      <p class="muted">Log file: <span class="mono">${esc(st.logFile)}</span></p>
+      <div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn ghost sm" id="openLog">Open log folder</button><button class="btn ghost sm" data-open="configDir">Open config folder</button></div>
     </div>`;
+  $$('[data-pick]').forEach((b) => (b.onclick = async () => {
+    const input = $(`#${b.dataset.pick}`);
+    try {
+      const dir = await api(wl.pickFolder, b.dataset.pick === 'ovGame' ? 'Choose the Total War WARHAMMER III folder' : 'Choose the Steam folder', input.value || input.placeholder);
+      if (dir) input.value = dir;
+    } catch (e) { fail(e); }
+  }));
+  const setNum = (id, key, min, max) => {
+    const el = $(`#${id}`);
+    el.onchange = async () => {
+      const v = Math.min(max, Math.max(min, Math.round(Number(el.value) || min)));
+      el.value = v;
+      S.state.settings = await api(wl.setSettings, { [key]: v });
+    };
+  };
+  setNum('sSaveCount', 'saveBackupCount', 1, 20);
+  setNum('sSaveSets', 'saveBackupSets', 1, 50);
+  $('#sSaves').onchange = async (ev) => { S.state.settings = await api(wl.setSettings, { backupSaves: ev.target.checked }); };
+  if ($('#sSteam')) $('#sSteam').onchange = async (ev) => { S.state.settings = await api(wl.setSettings, { startSteam: ev.target.checked }); };
+  $('#openLog').onclick = () => api(wl.openPath, st.logFile.replace(/[\\/][^\\/]+$/, '')).catch(fail);
 
   $$('input[name="lm"]').forEach((r) => (r.onchange = async () => {
     try {
@@ -745,7 +781,7 @@ async function renderSettings() {
   const copy = $('#copyOpt');
   if (copy) copy.onclick = async () => { await api(wl.copyText, st.steamLaunchOption); toast('Launch option copied. Paste it in Steam → Warhammer III → Properties → Launch options.'); };
   $$('[data-open]').forEach((b) => (b.onclick = () => {
-    const p = b.dataset.open === 'backupDir' ? st.backupDir : inst[b.dataset.open];
+    const p = b.dataset.open === 'backupDir' ? st.backupDir : b.dataset.open === 'configDir' ? st.configDir : inst[b.dataset.open];
     api(wl.openPath, p).catch(fail);
   }));
   $('#saveOverrides').onclick = async () => {
@@ -764,6 +800,111 @@ async function renderSettings() {
       toast('Workshop data refreshed.');
     } catch (e) { fail(e); }
   };
+}
+
+// ---------- history & saves ----------
+const fmtBytes = (n) => (n > 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n > 1e6 ? `${(n / 1e6).toFixed(0)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`);
+
+async function renderHistory() {
+  let versions = [];
+  let sv = null;
+  try {
+    [versions, sv] = await Promise.all([api(wl.listHistory), api(wl.listSaves)]);
+  } catch (e) { fail(e); return; }
+  if (S.view !== 'history') return;
+  // Compare each version with what the active profile would write (enabled mods in effective order).
+  const profileList = S.entries.filter((e) => e.enabled && modFor(e)).map((e) => e.pack);
+  const diff = (a, b) => {
+    const sa = new Set(a.map((x) => x.toLowerCase()));
+    const sb = new Set(b.map((x) => x.toLowerCase()));
+    const common = a.filter((x) => sb.has(x.toLowerCase())).map((x) => x.toLowerCase());
+    const commonB = b.filter((x) => sa.has(x.toLowerCase())).map((x) => x.toLowerCase());
+    return { added: b.filter((x) => !sa.has(x.toLowerCase())), removed: a.filter((x) => !sb.has(x.toLowerCase())), reordered: common.join() !== commonB.join() };
+  };
+  const backups = versions.filter((v) => !v.current);
+  $('#historySummary').innerHTML = `
+    <div class="stat"><span class="eyebrow">Versions</span><b>${versions.length}</b></div>
+    <div class="stat"><span class="eyebrow">Save backups</span><b>${sv ? sv.backups.length : 0}</b></div>`;
+  $('#historyCount').textContent = versions.length ? `${versions.length}` : '';
+  $('#historyList').innerHTML = versions.length ? versions.map((v) => {
+    const d = diff(profileList, v.mods);
+    const same = !d.added.length && !d.removed.length && !d.reordered;
+    const when = v.current ? v.time : v.replacedAt || v.time;
+    const lines = [...d.added.map((p) => `<div class="diffline add">+ ${esc(p)}</div>`), ...d.removed.map((p) => `<div class="diffline rem">− ${esc(p)}</div>`)];
+    return `<div class="hist ${v.current ? 'current' : ''}">
+      <div class="when">${v.current ? '<b>Current file</b>' : esc(fmtTime(when))}<small>${v.current ? `written ${esc(fmtAgo(v.time))}` : `replaced ${esc(fmtAgo(when))}`} · ${v.count} mods</small></div>
+      <div class="chg">
+        ${same ? '<span class="muted">Same as your current profile.</span>' : `<span>Compared with profile <b>${esc(S.state.active ? S.state.active.name : '')}</b>: ${d.added.length ? `<span class="diffline add">${d.added.length} more</span>` : ''}${d.added.length && d.removed.length ? ', ' : ''}${d.removed.length ? `<span class="diffline rem">${d.removed.length} fewer</span>` : ''}${(d.added.length || d.removed.length) && d.reordered ? ', ' : ''}${d.reordered ? 'different order' : ''}.</span>`}
+        ${lines.length ? `<details><summary class="muted">Show the differences (${lines.length})</summary>${lines.join('')}</details>` : ''}
+      </div>
+      <div class="acts">
+        <button class="btn outline sm" data-hprofile="${esc(v.id)}">Restore as profile</button>
+        ${v.current ? '' : `<button class="btn ghost sm" data-hwrite="${esc(v.id)}">Write back to used_mods.txt</button>`}
+      </div>
+    </div>`;
+  }).join('') : '<p class="muted">No versions yet: Warloader3 has not written used_mods.txt.</p>';
+  $$('[data-hprofile]').forEach((b) => (b.onclick = async () => {
+    if (!(await guardUnsaved())) return;
+    try {
+      applyState(await api(wl.historyAsProfile, b.dataset.hprofile));
+      toast(`Restored as profile <b>${esc(S.state.active.name)}</b>.`);
+      showView('mods');
+    } catch (e) { fail(e); }
+  }));
+  $$('[data-hwrite]').forEach((b) => (b.onclick = async () => {
+    const ok = await dialog({
+      title: 'Write this version <span class="serif">back?</span>',
+      body: '<p>used_mods.txt is replaced by this version, exactly as it was. The current file is backed up first. Your profiles do not change.</p>',
+      buttons: [{ label: 'Cancel', value: false }, { label: 'Write it back', kind: 'primary', value: true }],
+    });
+    if (!ok) return;
+    try {
+      await api(wl.historyWrite, b.dataset.hwrite);
+      toast('used_mods.txt written back.');
+      renderHistory();
+    } catch (e) { fail(e); }
+  }));
+
+  // save games
+  if (!sv || !sv.dir) {
+    $('#savesLede').textContent = 'The game\'s save folder was not found.';
+    $('#savesBody').innerHTML = '';
+    return;
+  }
+  $('#savesLede').innerHTML = `A campaign saved with mods that are later switched off often cannot be loaded again. ${S.state.settings.backupSaves ? `Warloader3 copies the <b>${S.state.settings.saveBackupCount}</b> newest saves whenever the game starts with a different mod set, and keeps the last <b>${S.state.settings.saveBackupSets}</b> backups.` : 'Automatic backups are <b>off</b> (Settings → Safety).'} Restoring never overwrites a save: a copy is added next to it.`;
+  const newest = sv.saves.slice(0, 5);
+  $('#savesBody').innerHTML = `
+    <div class="row" style="margin-bottom:12px"><button class="btn outline sm" id="svNow">Back up the newest saves now</button><button class="btn ghost sm" id="svOpen">Open save folder</button><button class="btn ghost sm" id="svOpenB">Open backups</button></div>
+    <div class="saveset"><p class="eyebrow">Newest saves</p><div class="files">${newest.map((f) => `<div><span>${esc(f.file)}${f.session ? `<br><span class="muted">played with ${f.session.bisect ? 'a crash-bisect test set' : `profile <b>${esc(f.session.profile || '?')}</b>`} · ${f.session.count} mods · started ${esc(fmtTime(f.session.start))}</span>` : ''}</span><span class="muted" style="text-align:right">${esc(fmtAgo(f.mtime))} · ${fmtBytes(f.size)}${f.session ? `<br><button class="btn ghost sm" data-sesprof="${f.session.id}" title="Make a profile with exactly the mods of that session">Profile from this save's mods</button>` : ''}</span></div>`).join('') || '<span class="muted">none</span>'}</div>
+    <p class="muted" style="margin-top:8px;font-size:12px">Saves made in a game started from Warloader3 show the mod set they were played with.</p></div>
+    ${sv.backups.map((b) => `<div class="saveset">
+      <p class="eyebrow">Backup · ${esc(fmtTime(b.time))} · ${esc(b.reason || '')}${b.profile ? ` · profile ${esc(b.profile)}` : ''} · ${fmtBytes(b.bytes)}</p>
+      <div class="files">${b.files.map((f) => `<div><span>${esc(f.file)}</span><button class="btn ghost sm" data-restore="${esc(b.id)}" data-file="${esc(f.file)}">Restore</button></div>`).join('')}</div>
+    </div>`).join('')}`;
+  $('#svNow').onclick = async () => {
+    try {
+      const r = await api(wl.backupSavesNow);
+      toast(r.skipped ? 'The newest saves are already backed up.' : `Backed up ${r.set.files.length} saves.`);
+      renderHistory();
+    } catch (e) { fail(e); }
+  };
+  $$('[data-sesprof]').forEach((b) => (b.onclick = async () => {
+    if (!(await guardUnsaved())) return;
+    try {
+      applyState(await api(wl.sessionProfile, Number(b.dataset.sesprof)));
+      toast(`Profile <b>${esc(S.state.active.name)}</b> has the mods this save was played with.`);
+      showView('mods');
+    } catch (e) { fail(e); }
+  }));
+  $('#svOpen').onclick = () => api(wl.openPath, sv.dir).catch(fail);
+  $('#svOpenB').onclick = () => api(wl.openPath, sv.backupDir).catch(fail);
+  $$('[data-restore]').forEach((b) => (b.onclick = async () => {
+    try {
+      const r = await api(wl.restoreSave, b.dataset.restore, b.dataset.file);
+      toast(`Restored as <span class="mono">${esc(r.file)}</span> in the save folder.`);
+      renderHistory();
+    } catch (e) { fail(e); }
+  }));
 }
 
 // ---------- launch / write ----------
@@ -812,18 +953,32 @@ async function launch() {
     if (choice === 'write') {
       const r = await api(wl.writeUsedMods, name, S.entries);
       markSaved();
+      noteWritten(r);
       toast(`Wrote <b>${r.count}</b> mods to used_mods.txt${r.backup ? ' (backup kept)' : ''}.`);
       return;
     }
     const r = await api(wl.launch, name, S.entries);
     markSaved();
+    noteWritten(r.written);
     const l = r.launch;
+    const extra = [
+      l.savesBackup ? `${l.savesBackup.files} save${l.savesBackup.files > 1 ? 's' : ''} backed up first.` : '',
+      l.steamStarted ? 'Steam was started for it.' : '',
+    ].filter(Boolean).join(' ');
     toast(l.dryRun
-      ? `Dry run: would start <span class="mono">${esc([l.cmd, ...l.args].join(' '))}</span>`
-      : `Starting Warhammer III with <b>${r.written.count}</b> mods. ${l.notes.map(esc).join(' ')}`);
+      ? `Dry run: would start <span class="mono">${esc([l.cmd, ...l.args].join(' '))}</span> ${extra}`
+      : `Starting Warhammer III with <b>${r.written.count}</b> mods. ${extra} ${l.notes.map(esc).join(' ')}`);
   } catch (e) {
     fail(e);
   }
+}
+
+/** Keep the sidebar's used_mods.txt count in step after Warloader3 wrote the file. */
+function noteWritten(written) {
+  if (!written || !S.state.usedMods) return;
+  S.state.usedMods.exists = true;
+  S.state.usedMods.count = written.count;
+  renderSidebarFoot();
 }
 
 function markSaved() {
@@ -1040,7 +1195,7 @@ function renderBisect() {
       </div>
       <label class="check"><input type="checkbox" id="bVanilla" checked> First check that the game works without any mods (one extra launch)</label>
       ${startTargetPicker()}
-      <div class="row"><button class="btn primary" id="bStart">Start crash bisect <span class="arrow">↗</span></button></div>
+      <div class="row"><button class="btn primary" id="bStart" ${S.state.ready && enabled > 1 ? '' : 'disabled title="Needs the game and at least two enabled mods"'}>Start crash bisect <span class="arrow">↗</span></button></div>
     </div>`;
     $('#bStart').onclick = startBisect;
     return;
@@ -1326,6 +1481,7 @@ async function bisectLaunch() {
   try {
     const r = await api(wl.bisectLaunch);
     S.state.bisect = r.bisect;
+    noteWritten(r.written);
     const l = r.launch;
     toast(l.dryRun
       ? `Dry run: wrote ${r.written.count} mods; would start <span class="mono">${esc([l.cmd, ...l.args].join(' '))}</span>`
@@ -1427,6 +1583,7 @@ function showView(v) {
   renderAll();
   if (v === 'settings') renderSettings();
   if (v === 'crash') renderCrash();
+  if (v === 'history') renderHistory();
   $('#main').scrollTop = 0;
 }
 
@@ -1470,7 +1627,8 @@ function wire() {
   $$('.nav').forEach((b) => (b.onclick = () => showView(b.dataset.view)));
   wl.onGameExited(onGameExited);
   wl.onGameStarted(() => toast('Warhammer III is running.'));
-  $('#toasts').addEventListener('click', (ev) => {
+  wl.onLaunchStatus((p) => toast(esc(p.text)));
+  document.addEventListener('click', (ev) => {
     const a = ev.target.closest('[data-goto]');
     if (a) { ev.preventDefault(); showView(a.dataset.goto); }
   });
@@ -1654,5 +1812,5 @@ function setShown(on) {
 wire();
 rescan().then(() => {
   const v = location.hash.replace('#', '');
-  if (['mods', 'issues', 'conflicts', 'crash', 'settings'].includes(v)) showView(v);
+  if (['mods', 'issues', 'conflicts', 'crash', 'history', 'settings'].includes(v)) showView(v);
 });

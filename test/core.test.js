@@ -357,3 +357,72 @@ test('bisect compares crash rounds with the hunted crash', () => {
   const c = bisect.create({ profile: 'p', entries, mods: ms, target: { signature: B.signature, label: 'B' } });
   assert.equal(c.target.auto, false);
 });
+
+test('save backups: newest saves copied, unchanged sets skipped, rotation, restore never overwrites', () => {
+  const saves = require('../src/core/saves');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-saves-'));
+  const app = path.join(tmp, 'appdata');
+  const root = path.join(tmp, 'backups');
+  fs.mkdirSync(path.join(app, 'save_games'), { recursive: true });
+  const mk = (name, t) => {
+    const p = path.join(app, 'save_games', name);
+    fs.writeFileSync(p, name);
+    fs.utimesSync(p, t, t);
+  };
+  mk('a.save', 1000); mk('b.save', 2000); mk('c.save', 3000); mk('d.save', 4000);
+  fs.writeFileSync(path.join(app, 'save_games', 'notes.txt'), 'x');
+  const r1 = saves.backupSaves(app, root, { count: 2, keepSets: 2, reason: 'test', now: 10_000_000 });
+  assert.deepEqual(r1.set.files.map((f) => f.file).sort(), ['c.save', 'd.save']);
+  assert.ok(saves.backupSaves(app, root, { count: 2, keepSets: 2, now: 10_000_100 }).skipped);
+  mk('e.save', 5000);
+  saves.backupSaves(app, root, { count: 2, keepSets: 2, now: 10_000_200 });
+  mk('f.save', 6000);
+  saves.backupSaves(app, root, { count: 2, keepSets: 2, now: 10_000_300 });
+  const sets = saves.listBackups(root);
+  assert.equal(sets.length, 2);
+  assert.deepEqual(sets[0].files.map((f) => f.file).sort(), ['e.save', 'f.save']);
+  const back = saves.restoreSave(app, root, sets[0].id, 'f.save');
+  assert.equal(back.file, 'f (restored).save');
+  assert.throws(() => saves.restoreSave(app, root, '../x', 'f.save'));
+  assert.equal(saves.backupSaves(path.join(tmp, 'none'), root), null);
+});
+
+test('used_mods history lists the current file and the backups, newest first', () => {
+  const history = require('../src/core/history');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-hist-'));
+  const file = path.join(tmp, 'used_mods.txt');
+  const bdir = path.join(tmp, 'backups');
+  fs.writeFileSync(file, 'mod "a.pack";\r\n');
+  writeUsedMods(file, 'mod "a.pack";\r\nmod "b.pack";\r\n', { backupDir: bdir });
+  writeUsedMods(file, 'mod "c.pack";\r\n', { backupDir: bdir });
+  const h = history.listHistory(bdir, file);
+  assert.equal(h.length, 3);
+  assert.ok(h[0].current);
+  assert.deepEqual(h[0].mods, ['c.pack']);
+  assert.deepEqual(h.slice(1).map((v) => v.mods.length).sort(), [1, 2]);
+  assert.ok(h.slice(1).every((v) => v.replacedAt > 0));
+  assert.deepEqual(history.diffLists(['a', 'b'], ['b', 'a', 'c']), { added: ['c'], removed: [], reordered: true });
+  assert.throws(() => history.resolveVersion(bdir, file, '../../etc/passwd'));
+});
+
+test('game environment drops what an AppImage and Electron add', () => {
+  const { cleanEnv } = require('../src/core/launcher');
+  const e = cleanEnv({
+    APPDIR: '/tmp/.mount_W1', APPIMAGE: '/x.AppImage', ARGV0: 'x', OWD: '/h', HOME: '/h',
+    PATH: '/tmp/.mount_W1:/tmp/.mount_W1/usr/sbin:/usr/bin', LD_LIBRARY_PATH: '/tmp/.mount_W1/usr/lib',
+    XDG_DATA_DIRS: '/tmp/.mount_W1/usr/share/:/usr/share/', ORIGINAL_XDG_CURRENT_DESKTOP: 'KDE', XDG_CURRENT_DESKTOP: 'Unity', ELECTRON_RUN_AS_NODE: '1',
+  });
+  assert.deepEqual(e, { HOME: '/h', PATH: '/usr/bin', XDG_DATA_DIRS: '/usr/share/', XDG_CURRENT_DESKTOP: 'KDE' });
+});
+
+test('a save belongs to the launch session it was written in', () => {
+  const { sessionFor } = require('../src/core/saves');
+  const min = 60000;
+  const sessions = [{ id: 1, start: 10 * min, end: 50 * min }, { id: 2, start: 100 * min, end: null }, { id: 3, start: 200 * min, end: 300 * min }];
+  assert.equal(sessionFor(30 * min, sessions).id, 1);
+  assert.equal(sessionFor(50 * min + 30000, sessions).id, 1); // the autosave on exit
+  assert.equal(sessionFor(70 * min, sessions), null); // after the game exited, before the next start
+  assert.equal(sessionFor(150 * min, sessions).id, 2); // no end recorded: until the next session
+  assert.equal(sessionFor(250 * min, sessions).id, 3);
+  assert.equal(sessionFor(5 * min, sessions), null);
+});

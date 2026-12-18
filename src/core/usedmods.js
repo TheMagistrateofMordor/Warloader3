@@ -56,6 +56,7 @@ function writeUsedMods(file, content, { backupDir, keep = 20 } = {}) {
       fs.mkdirSync(backupDir, { recursive: true });
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
       backup = path.join(backupDir, `used_mods.${stamp}.txt`);
+      for (let i = 2; fs.existsSync(backup); i++) backup = path.join(backupDir, `used_mods.${stamp}-${i}.txt`);
       fs.writeFileSync(backup, prev);
       const old = fs.readdirSync(backupDir).filter((f) => /^used_mods\..*\.txt$/.test(f)).sort();
       for (const f of old.slice(0, Math.max(0, old.length - keep))) fs.rmSync(path.join(backupDir, f), { force: true });

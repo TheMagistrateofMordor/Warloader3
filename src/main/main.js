@@ -14,13 +14,30 @@ const steam = require('../core/steam');
 const launcher = require('../core/launcher');
 const bisect = require('../core/bisect');
 const { listCrashes, groupCrashes, compactCrash, compareSignatures } = require('../core/minidump');
+const saves = require('../core/saves');
+const history = require('../core/history');
 
 app.setName('Warloader3');
 const CONFIG_DIR = process.env.WARLOADER_CONFIG_DIR || path.join(app.getPath('appData'), 'warloader3');
 const CACHE_DIR = path.join(process.env.XDG_CACHE_HOME || path.join(app.getPath('home'), '.cache'), 'warloader3');
 const DRY_LAUNCH = process.env.WARLOADER_DRY_LAUNCH === '1';
 
+// ----- log file: what happened, for troubleshooting a real install -----
+const LOG_DIR = path.join(CONFIG_DIR, 'logs');
+const LOG_FILE = path.join(LOG_DIR, 'warloader3.log');
+function log(...parts) {
+  const line = `${new Date().toISOString()} ${parts.map((p) => (p instanceof Error ? p.stack || p.message : typeof p === 'string' ? p : JSON.stringify(p))).join(' ')}\n`;
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    if (fs.existsSync(LOG_FILE) && fs.statSync(LOG_FILE).size > 1024 * 1024) fs.renameSync(LOG_FILE, `${LOG_FILE}.1`);
+    fs.appendFileSync(LOG_FILE, line);
+  } catch { /* logging must never break the app */ }
+}
+process.on('uncaughtException', (err) => log('uncaught', err));
+process.on('unhandledRejection', (err) => log('unhandled rejection', err));
+
 const store = new Store(CONFIG_DIR);
+const SAVE_BACKUP_DIR = path.join(CONFIG_DIR, 'save-backups');
 const workshop = new WorkshopCache(path.join(CACHE_DIR, 'workshop.json'));
 let scanResult = null;
 let win = null;
@@ -142,6 +159,9 @@ function stateView() {
     version: app.getVersion(),
     bisect: bisect.view(store.state.bisect || null),
     gameRunning: launcher.gameRunning(),
+    logFile: LOG_FILE,
+    saveBackupDir: SAVE_BACKUP_DIR,
+    ready: !!(scanResult && scanResult.install.gameDir),
   };
 }
 
@@ -212,16 +232,49 @@ function doWrite(entries) {
 // ----- launching and watching the game -----
 let monitor = null;
 
+/** Back up the newest saves when the game is about to start with a different mod set than last time. */
+function maybeBackupSaves(content, { reason, profile, force = false } = {}) {
+  const st = store.settings;
+  if (!st.backupSaves || !scanResult || !scanResult.install.appDataDir) return null;
+  const key = hash(content);
+  if (!force && store.state.lastLaunchModsHash === key) return null;
+  try {
+    const r = saves.backupSaves(scanResult.install.appDataDir, SAVE_BACKUP_DIR, { count: st.saveBackupCount, keepSets: st.saveBackupSets, reason, profile });
+    if (r && !r.skipped) log('saves backed up:', r.set.id, `${r.set.files.length} files`, reason);
+    return r;
+  } catch (err) {
+    log('save backup failed', err);
+    return { error: String(err.message || err) };
+  }
+}
+
 async function startGame(entries, { profile = null, bisect: isBisect = false } = {}) {
   if (!DRY_LAUNCH && launcher.gameRunning()) throw new Error('Warhammer III is already running.');
+  const method = store.settings.launchMethod;
+  // The game needs a running Steam client; `steam -applaunch` starts it by itself.
+  let steamStarted = false;
+  if (!DRY_LAUNCH && method !== 'steam' && store.settings.startSteam && !launcher.steamRunning()) {
+    const r = await launcher.startSteam(scanResult.install, { onStatus: (text) => send('launch:status', { text }) });
+    steamStarted = r.started;
+    log('steam started before launch');
+  }
+  const { content } = usedModsFor(entries);
+  const savesBackup = isBisect ? null : maybeBackupSaves(content, { reason: 'mod set changed', profile });
   const written = doWrite(entries);
-  const res = await launcher.launch(scanResult.install, store.settings.launchMethod, {
+  const res = await launcher.launch(scanResult.install, method, {
     logFile: path.join(CONFIG_DIR, 'logs', 'last-launch.log'),
     dryRun: DRY_LAUNCH,
   });
   const at = Date.now();
   store.state.lastLaunch = { time: at, profile, method: res.method, bisect: isBisect };
+  // Remember the mod set of this session, so saves made during it can be traced back to it.
+  const packs = usedModsFor(entries).content.split('\r\n').map((l) => (/^mod "(.*)";$/.exec(l) || [])[1]).filter(Boolean);
+  store.state.sessions = [...(store.state.sessions || []), { id: at, start: at, end: null, profile, bisect: isBisect, packs, dryRun: !!res.dryRun }].slice(-60);
+  store.state.lastLaunchModsHash = hash(content);
   store.save();
+  log('launch', res.dryRun ? '(dry run)' : `pid ${res.pid}`, res.method, `${written.count} mods`, profile ? `profile ${profile}` : '', isBisect ? 'bisect' : '');
+  res.steamStarted = steamStarted;
+  res.savesBackup = savesBackup && !savesBackup.skipped && savesBackup.set ? { id: savesBackup.set.id, files: savesBackup.set.files.length } : null;
   if (!res.dryRun) watchGame(at, isBisect);
   return { written, launch: res };
 }
@@ -247,6 +300,12 @@ function watchGame(launchedAt, isBisect) {
         const install = scanResult.install;
         const crashes = listCrashes(install.appDataDir, { gameDir: install.gameDir, limit: 5 }).filter((c) => c.mtime >= launchedAt - 2000);
         const noCleanExit = install.appDataDir ? fs.existsSync(path.join(install.appDataDir, 'logs', 'no_clean_exit')) : false;
+        const ses = (store.state.sessions || []).find((x) => x.start === launchedAt);
+        if (ses) {
+          ses.end = Date.now();
+          store.save();
+        }
+        log('game exited', seen ? `after ${Math.round((Date.now() - firstSeen) / 1000)} s` : '(never seen)', crashes[0] ? `crash ${crashes[0].file} ${crashes[0].signature}` : 'no dump', noCleanExit ? 'no_clean_exit' : '');
         send('game:exited', {
           started: seen,
           durationMs: seen ? Date.now() - firstSeen : 0,
@@ -268,13 +327,17 @@ function wrap(fn) {
     try {
       return { ok: true, value: await fn(...args) };
     } catch (err) {
+      log('error in', fn.channel || '?', err);
       return { ok: false, error: String((err && err.message) || err) };
     }
   };
 }
 
 function registerIpc() {
-  const h = (ch, fn) => ipcMain.handle(ch, wrap(fn));
+  const h = (ch, fn) => {
+    fn.channel = ch;
+    ipcMain.handle(ch, wrap(fn));
+  };
   h('state:get', () => stateView());
   h('scan:run', async ({ workshop: fetchWs = true, forceWorkshop = false } = {}) => {
     scanResult = await runScan();
@@ -410,6 +473,7 @@ function registerIpc() {
       const g = groupCrashes(listCrashes(scanResult.install.appDataDir, { gameDir: scanResult.install.gameDir, limit: 200 })).find((x) => x.signature === opts.target);
       target = { signature: opts.target, label: g ? g.label : opts.target };
     }
+    maybeBackupSaves(usedModsFor(entries).content, { reason: 'crash bisect started', profile: name, force: true });
     store.setBisect(bisect.create({ target, profile: name, entries: normalizeEntries(entries), mods: scanResult.mods, vanillaCheck: opts.vanillaCheck !== false, mode: opts.mode || 'startup' }));
     return bview();
   });
@@ -512,6 +576,65 @@ function registerIpc() {
     return stateView();
   });
 
+  // ----- save games -----
+  h('saves:list', () => {
+    const dir = scanResult && scanResult.install.appDataDir;
+    const sessions = (store.state.sessions || []).filter((x) => !x.dryRun);
+    const withSession = (f) => {
+      const ses = saves.sessionFor(f.mtime, sessions);
+      return ses ? { ...f, session: { id: ses.id, start: ses.start, profile: ses.profile, bisect: ses.bisect, count: ses.packs.length } } : f;
+    };
+    return { dir: saves.savesDir(dir), saves: saves.listSaves(dir).slice(0, 12).map(withSession), backups: saves.listBackups(SAVE_BACKUP_DIR), backupDir: SAVE_BACKUP_DIR };
+  });
+  h('saves:backupNow', () => {
+    const r = saves.backupSaves(scanResult.install.appDataDir, SAVE_BACKUP_DIR, { count: store.settings.saveBackupCount, keepSets: store.settings.saveBackupSets, reason: 'by hand', profile: store.state.activeProfile });
+    if (!r) throw new Error('No saves found');
+    return r;
+  });
+  h('saves:restore', (setId, file) => saves.restoreSave(scanResult.install.appDataDir, SAVE_BACKUP_DIR, setId, file));
+  h('saves:sessionProfile', (sessionId) => {
+    const ses = (store.state.sessions || []).find((x) => x.id === sessionId);
+    if (!ses) throw new Error('That session is no longer remembered');
+    const used = { mods: ses.packs, workingDirs: [] };
+    const base = `Save set ${new Date(ses.start).toISOString().slice(0, 16).replace('T', ' ')}`;
+    let name = base;
+    for (let i = 2; store.state.profiles[name]; i++) name = `${base} (${i})`;
+    const entries = reconcile(fromUsedMods(used, scanResult.mods, {}), scanResult.mods);
+    store.upsertProfile(name, entries, { source: `session ${ses.id}` });
+    store.setActive(name);
+    return stateView();
+  });
+
+  // ----- used_mods.txt history -----
+  const usedPath = () => scanResult.install.usedModsPath;
+  h('history:list', () => history.listHistory(path.join(CONFIG_DIR, 'backups'), usedPath()));
+  h('history:asProfile', (id) => {
+    const file = history.resolveVersion(path.join(CONFIG_DIR, 'backups'), usedPath(), id);
+    const used = readUsedMods(file);
+    const t = id === 'current' ? new Date() : new Date(fs.statSync(file).mtimeMs);
+    const base = `Restored ${t.toISOString().slice(0, 16).replace('T', ' ')}`;
+    let name = base;
+    for (let i = 2; store.state.profiles[name]; i++) name = `${base} (${i})`;
+    store.upsertProfile(name, reconcile(fromUsedMods(used, scanResult.mods, workshopDirMap(used)), scanResult.mods), { source: `history ${id}` });
+    store.setActive(name);
+    return stateView();
+  });
+  h('history:write', (id) => {
+    if (id === 'current') throw new Error('That is the current file');
+    const file = history.resolveVersion(path.join(CONFIG_DIR, 'backups'), usedPath(), id);
+    const content = fs.readFileSync(file, 'utf8');
+    const res = writeUsedMods(usedPath(), content, { backupDir: path.join(CONFIG_DIR, 'backups') });
+    store.state.lastWrittenHash = hash(content);
+    store.save();
+    log('history: wrote back', id);
+    return res;
+  });
+
+  h('dialog:pickFolder', async (title, current) => {
+    const r = await dialog.showOpenDialog(win, { title: title || 'Choose folder', defaultPath: current || app.getPath('home'), properties: ['openDirectory', 'showHiddenFiles'] });
+    return r.canceled || !r.filePaths.length ? null : r.filePaths[0];
+  });
+
   h('settings:set', (patch) => store.setSettings(patch));
   h('modmeta:set', (key, patch) => {
     store.setModMeta(key, patch);
@@ -548,7 +671,22 @@ function createWindow() {
   win.webContents.on('will-navigate', (e) => e.preventDefault());
 }
 
+const primary = !!process.env.WARLOADER_SCREENSHOT || app.requestSingleInstanceLock();
+if (!primary) {
+  // Another Warloader3 is open: it gets the focus, this one quits (two would overwrite each other's state).
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.focus();
+    }
+  });
+}
+
 app.whenReady().then(() => {
+  if (!primary) return;
+  log(`start ${app.getVersion()} electron ${process.versions.electron} node ${process.versions.node}`, process.env.APPIMAGE ? `appimage ${process.env.APPIMAGE}` : app.getAppPath(), DRY_LAUNCH ? 'DRY' : '');
   Menu.setApplicationMenu(null);
   registerIpc();
   createWindow();

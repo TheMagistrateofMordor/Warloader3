@@ -10,6 +10,10 @@ const DEFAULT_SETTINGS = {
   confirmWrite: true,
   gameDir: '',
   steamRoot: '',
+  startSteam: true, // start the Steam client before launching when it is not running
+  backupSaves: true, // copy the newest saves before the game starts with a different mod set
+  saveBackupCount: 3,
+  saveBackupSets: 5,
 };
 
 class Store {

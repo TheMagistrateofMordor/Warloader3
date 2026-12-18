@@ -64,6 +64,15 @@ Warloader3 reads your installation directly (packs, Workshop folders, Steam's ow
 - **Direct** (Windows): starts `Warhammer3.exe used_mods.txt;` in the game folder.
 - Before writing, a dialog shows what changes (+/−), which missing packs are left out, and whether another program changed the file since Warloader3 last wrote it. The previous file is backed up (last 20 kept).
 - Refuses to launch while the game is already running.
+- **Starts Steam first** when it is not running (the game needs the client) and waits until it has signed in. Can be switched off in Settings.
+- The game gets a clean environment: what Electron and an AppImage add for themselves (an AppImage puts its own library folder in `LD_LIBRARY_PATH`) is removed, so Proton and Wine load only system libraries.
+
+**History & saves**
+- **Mod list history**: every version of `used_mods.txt` that Warloader3 replaced, compared with your current profile (+/−, order). Take one back as a new profile, or write it back exactly as it was.
+- **Save-game backups**: when the game starts with a different mod set than last time (and when a crash bisect starts), the newest saves are copied first (3 saves per backup, last 5 backups; both adjustable). A campaign saved with mods that are later switched off often cannot be loaded again, and an autosave made during a test can overwrite the save you care about. Restoring adds a copy next to the existing saves, it never overwrites one.
+- **Which mods was this save made with?** Every launch from Warloader3 is remembered with its mod list. Saves written during that session show the profile and mod count they were played with, and *Profile from this save's mods* recreates exactly that mod set.
+
+**Troubleshooting**: Warloader3 keeps a log (`~/.config/warloader3/logs/warloader3.log`: starts, launches, game exits with crash dumps, save backups, errors); the game's own output of the last launch is in `last-launch.log` next to it. Only one Warloader3 window runs at a time.
 
 ![Crash hunt](docs/crash-hunt.png)
 ![Issues](docs/issues.png)
@@ -71,15 +80,24 @@ Warloader3 reads your installation directly (packs, Workshop folders, Steam's ow
 
 ## Install
 
-### Arch Linux (PKGBUILD)
+### Arch Linux (package)
+
+From a local checkout (works while the repository is private; builds the last commit):
 
 ```bash
 git clone https://github.com/TheMagistrateofMordor/Warloader3.git
-cd Warloader3/packaging/aur
-makepkg -si
+cd Warloader3
+packaging/build-arch-package.sh
+sudo pacman -U dist/warloader3-*.pkg.tar.zst
 ```
 
-The package uses the system `electron` and installs `warloader3`, a desktop entry and icons. While the repository is private, `makepkg` needs git access to it (for example `gh auth setup-git`).
+The package runs on Arch's `electron44` (installed as a dependency by pacman) and installs `/usr/bin/warloader3`, a desktop entry and icons. Uninstall with `sudo pacman -R warloader3`; your profiles in `~/.config/warloader3` stay.
+
+`packaging/aur/PKGBUILD` is the same package built from a release tag on GitHub, for the AUR once the repository is public (while it is private, `makepkg` needs git access, for example `gh auth setup-git`).
+
+### AppImage
+
+`npm run dist` builds `dist/Warloader3-<version>.AppImage` (bundles its own Electron; no install needed, `chmod +x` and run).
 
 ### From source (any distro, Windows)
 
@@ -116,24 +134,25 @@ On Windows the same is read from the registry (`SteamPath`) and `%APPDATA%`. Pat
 
 Packs are read with a small PFH5/PFH4 reader (`src/core/pack.js`): header, dependency list and file index, plus the first bytes of every DB table (zstd-compressed vanilla entries included). Results are cached per pack by size and modification time, so a rescan of ~250 mods and ~270 game packs takes well under a second.
 
-Warloader3's own data lives in `~/.config/warloader3` (profiles, settings, `used_mods.txt` backups) and `~/.cache/warloader3` (pack and Workshop cache).
+Warloader3's own data lives in `~/.config/warloader3` (profiles, settings, `used_mods.txt` backups, save backups, logs) and `~/.cache/warloader3` (pack and Workshop cache).
 
 ## Roadmap
 
 Ideas for next versions, roughly by value:
 
-1. **Call stacks in signatures.** Walk the crashing thread's stack (with the game's unwind data) so crashes outside every module can be told apart by where they were called from.
-2. **Continue campaign.** CA's launcher starts saves with `game_startup_mode campaign_load "<save>" ;`. Offer *Continue* with the newest save, and warn when the save was made with a different mod set.
-3. **Save-game safety.** Back up the save folder automatically before launching with a changed mod set.
-4. **Row-level DB conflicts.** Today conflicts are file-level. With RPFM schemas, detect the same primary key in different table files (the silent kind of conflict).
-5. **Workshop actions.** Open/subscribe missing dependencies straight from the issue, read *Required items* of each Workshop item, import a Workshop collection as a profile.
-6. **History & restore.** A timeline of written mod lists (backups already exist) with diff and one-click restore; compare two profiles side by side.
+1. **Continue campaign.** Start straight into the newest save (`game_startup_mode campaign_load "<save>" ;`), with a warning when that save was played with a different mod set than the active profile (the session link above makes this possible).
+2. **Update watch.** Compare Workshop update times on every start and show what changed since the last game: *3 mods updated since you last played*, with the option to test those first in a crash hunt.
+3. **Pre-flight check before a launch.** One click that starts the game with the new mod set in startup mode and closes it at the main menu, to catch start-up crashes before you load a campaign.
+4. **Call stacks in signatures.** Walk the crashing thread's stack (with the game's unwind data) so crashes outside every module can be told apart by where they were called from.
+5. **Row-level DB conflicts.** Today conflicts are file-level. With RPFM schemas, detect the same primary key in different table files (the silent kind of conflict).
+6. **Workshop actions.** Open/subscribe missing dependencies straight from the issue, read *Required items* of each Workshop item, import a Workshop collection as a profile.
 7. **Log viewer.** `lua_mod_log.txt`, script error logs and mod logs in the game folder, filtered per mod, plus `modified.log` versus the profile ("the game did not load X").
 8. **Pack inspector.** Browse a pack's files, table versions and scripts; open in RPFM.
 9. **Native-code allowlist.** Per mod approve or block DLL-loading scripts; offer to remove orphaned DLLs from the game folder (with confirmation).
 10. **CLI and tray.** `warloader3 launch --profile "Campaign"` for Steam launch options and scripts; tray icon with quick profile switch.
 11. **Profile sharing.** Share a profile as a short code or file including Workshop ids, so a friend can subscribe to exactly that set (multiplayer).
-12. **Windows polish & Flatpak.** Test matrix for Windows, Flatpak Steam and multiple libraries; signed builds; AUR publication once the repo is public.
+12. **Profile compare.** Two profiles side by side: which mods differ, which are in another order.
+13. **Windows polish & Flatpak.** Test matrix for Windows, Flatpak Steam and multiple libraries; signed builds; AUR publication once the repo is public.
 
 ## Nederlands
 
@@ -154,7 +173,9 @@ De **compatibiliteitscontrole** waarschuwt voor:
 
 Warloader3 schrijft `used_mods.txt` zelf, met een back-up van het vorige bestand, en start het spel zonder de launcher van CA. Daardoor kan niets anders je lijst meer overschrijven.
 
-Installeren op Arch: `cd packaging/aur && makepkg -si`. Vanaf de broncode: `npm install && npm start`.
+**Geschiedenis & saves**: elke versie van `used_mods.txt` die Warloader3 verving blijft bewaard; je kunt hem vergelijken met je profiel, terugzetten als profiel of terugschrijven. Voordat het spel start met een andere mod-set maakt Warloader3 een back-up van je nieuwste saves. Bij elke save zie je met welk profiel en hoeveel mods hij gespeeld is, en met één klik maak je een profiel met precies die mods. Draait Steam niet, dan start Warloader3 het eerst.
+
+Installeren op Arch (vanuit een lokale kopie van de repo): `packaging/build-arch-package.sh` en daarna `sudo pacman -U dist/warloader3-*.pkg.tar.zst`. Of het AppImage uit `npm run dist`. Vanaf de broncode: `npm install && npm start`.
 
 ## License
 

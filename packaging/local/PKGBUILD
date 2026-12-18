@@ -1,0 +1,40 @@
+# Local build of Warloader3 from this git checkout (the committed HEAD), for testing a production
+# install on Arch before the AUR package exists. Build with packaging/build-arch-package.sh, or:
+#   cd packaging/local && makepkg -sf
+# and install the result with: sudo pacman -U warloader3-*.pkg.tar.zst
+pkgname=warloader3
+pkgver=0.6.0
+pkgrel=1
+pkgdesc='Mod manager for Total War: WARHAMMER III (Steam + Proton): profiles, load order, compatibility checks, crash hunt'
+arch=('any')
+url='https://github.com/TheMagistrateofMordor/Warloader3'
+license=('MIT')
+depends=('electron44')
+optdepends=('steam: to run the game')
+makedepends=('git')
+checkdepends=('nodejs')
+source=("$pkgname::git+file://${startdir%/packaging/local}")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$pkgname"
+  # v0.6.0 -> 0.6.0; commits after the tag -> 0.6.0.r3.gabc1234
+  git describe --tags --long 2>/dev/null | sed 's/^v//;s/-0-g[0-9a-f]*$//;s/\([^-]*-g\)/r\1/;s/-/./g' || echo 0.0.0
+}
+
+check() {
+  cd "$pkgname"
+  node --test test/
+}
+
+package() {
+  cd "$pkgname"
+  install -d "$pkgdir/usr/lib/$pkgname"
+  cp -r src assets package.json "$pkgdir/usr/lib/$pkgname/"
+  install -Dm755 packaging/warloader3.sh "$pkgdir/usr/bin/warloader3"
+  install -Dm644 packaging/warloader3.desktop "$pkgdir/usr/share/applications/warloader3.desktop"
+  install -Dm644 assets/icon.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/warloader3.png"
+  install -Dm644 assets/icon-256.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/warloader3.png"
+  install -Dm644 assets/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/warloader3.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -1,12 +1,12 @@
 # Maintainer: TheMagistrateofMordor
 pkgname=warloader3
-pkgver=0.5.0
+pkgver=0.6.0
 pkgrel=1
 pkgdesc='Mod manager for Total War: WARHAMMER III (Steam + Proton): profiles, load order, compatibility checks'
 arch=('any')
 url='https://github.com/TheMagistrateofMordor/Warloader3'
 license=('MIT')
-depends=('electron')
+depends=('electron44')
 optdepends=('steam: to run the game')
 makedepends=('git')
 checkdepends=('nodejs')
