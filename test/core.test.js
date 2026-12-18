@@ -212,3 +212,46 @@ test('minidump summary explains access violations', () => {
   assert.ok(s2.outsideModules);
   assert.match(s2.detail, /executing/);
 });
+
+test('narrowing inside a group finds the member and keeps every mod with what it needs', () => {
+  const ms = [];
+  const entries = [];
+  const mk = (pack, deps = []) => { ms.push({ key: pack, pack, dependencies: deps }); entries.push({ pack, enabled: true }); };
+  mk('base_framework.pack');
+  mk('sub_a.pack', ['base_framework.pack']);
+  mk('sub_b.pack', ['base_framework.pack']);
+  mk('sub_c.pack', ['sub_b.pack']);
+  mk('base_framework_compat_patch.pack');
+  for (let i = 0; i < 12; i++) mk(`other${i}.pack`);
+  for (const culprit of ['base_framework.pack', 'sub_a.pack', 'sub_c.pack', 'base_framework_compat_patch.pack']) {
+    let s = bisect.create({ profile: 'p', entries, mods: ms });
+    const run = () => {
+      while (s.phase !== 'done') {
+        const on = bisect.testPacks(s);
+        for (const p of on) for (const d of ms.find((m) => m.pack === p).dependencies) assert.ok(on.includes(d), `${p} enabled without ${d}`);
+        if (on.includes('base_framework_compat_patch.pack')) assert.ok(on.includes('base_framework.pack'), 'patch without base');
+        s = bisect.record(s, s.step.kind !== 'vanilla' && on.includes(culprit) ? 'crash' : 'ok');
+      }
+    };
+    run();
+    assert.equal(s.result.kind, 'found');
+    assert.ok(bisect.view(s).canNarrow);
+    s = bisect.narrow(s, ms);
+    assert.equal(s.phase, 'narrow');
+    run();
+    assert.equal(s.result.kind, 'member');
+    assert.equal(s.result.member, culprit);
+    const v = bisect.view(s);
+    assert.deepEqual(v.culpritPacks, [culprit]);
+    assert.ok(v.disablePacks.includes(culprit));
+    if (culprit === 'sub_c.pack') assert.deepEqual(s.result.needs, ['base_framework.pack', 'sub_b.pack']);
+    if (culprit === 'base_framework.pack') assert.equal(v.disablePacks.length, 5); // everything needs it
+    if (culprit === 'sub_a.pack') assert.deepEqual(v.disablePacks, ['sub_a.pack']);
+    // undo steps back into narrowing; going back further returns to the group result
+    let u = bisect.undo(s);
+    assert.equal(u.phase, 'narrow');
+    while (u.phase === 'narrow') u = bisect.undo(u);
+    assert.equal(u.result.kind, 'found');
+    assert.equal(u.narrow, null);
+  }
+});

@@ -438,12 +438,22 @@ function registerIpc() {
     store.setBisect(null);
     return { written };
   });
+  h('bisect:narrow', () => {
+    store.setBisect(bisect.narrow(store.state.bisect, scanResult.mods));
+    return bview();
+  });
+  h('bisect:cancelNarrow', () => {
+    store.setBisect(bisect.cancelNarrow(store.state.bisect));
+    return bview();
+  });
   h('bisect:disableCulprit', () => {
     const b = store.state.bisect;
     if (!b || !b.result || b.result.cluster == null) throw new Error('No culprit found yet');
-    const off = new Set(b.clusters[b.result.cluster].packs.map((x) => x.toLowerCase()));
+    const off = new Set(bisect.view(b).disablePacks.map((x) => x.toLowerCase()));
     const p = store.state.profiles[b.profile];
-    store.upsertProfile(b.profile, p.entries.map((e) => (off.has(e.pack.toLowerCase()) ? { ...e, enabled: false, pin: undefined } : e)));
+    let entries = p.entries.map((e) => (off.has(e.pack.toLowerCase()) ? { ...e, enabled: false, pin: undefined } : e));
+    if (p.autoSort !== false) entries = sortSmart(entries, scanResult.mods);
+    store.upsertProfile(b.profile, entries);
     return stateView();
   });
 

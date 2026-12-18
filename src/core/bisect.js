@@ -7,6 +7,11 @@
 //
 // Each step tests "cleared + first half of the suspects". Crash: the culprit is in that half.
 // Works: that half is cleared and the culprit is in the other half. About log2(clusters) launches.
+//
+// Narrowing inside a group: the group's mods are put in dependency order (a mod after everything it
+// needs), so every prefix of that order can be enabled safely. "Cleared + no group mods" works and
+// "cleared + the whole group" crashes; a binary search over the prefix length finds the first mod that
+// makes it crash. That mod is the culprit (together with the mods it needs, which worked on their own).
 
 const { patchBases } = require('./sort');
 
@@ -83,6 +88,28 @@ function next(state) {
     s.step = null;
     return s;
   }
+  if (s.phase === 'narrow') {
+    const n = s.narrow;
+    if (n.hi - n.lo <= 1) {
+      const member = n.order[n.hi - 1];
+      s.phase = 'done';
+      s.step = null;
+      s.result = {
+        kind: 'member',
+        cluster: n.cluster,
+        member,
+        needs: needsOf(n, member),
+        dependents: dependentsOf(n, member),
+        reason: n.hi - 1 === 0
+          ? 'With only this mod of the group the game crashes.'
+          : `Up to the mod before it the game works; adding this mod makes it crash${needsOf(n, member).length ? ' (the mods it needs were enabled and are fine on their own)' : ''}.`,
+      };
+      return s;
+    }
+    const mid = Math.floor((n.lo + n.hi) / 2);
+    s.step = { kind: 'narrow', test: [...s.cleared], extra: n.order.slice(0, mid), mid };
+    return s;
+  }
   if (s.suspects.length === 0) {
     s.phase = 'done';
     s.step = null;
@@ -108,7 +135,8 @@ function record(state, outcome, info = {}) {
   const step = s.step;
   s.history.push({
     kind: step.kind,
-    tested: modCount(s, step.test),
+    tested: modCount(s, step.test) + (step.extra ? step.extra.length : 0),
+    narrowBefore: s.narrow ? { lo: s.narrow.lo, hi: s.narrow.hi } : null,
     suspectsBefore: [...s.suspects],
     clearedBefore: [...s.cleared],
     phaseBefore: s.phase,
@@ -128,6 +156,10 @@ function record(state, outcome, info = {}) {
       s.cleared = [...s.cleared, ...step.half];
       s.suspects = s.suspects.filter((i) => !step.half.includes(i));
     }
+  } else if (step.kind === 'narrow') {
+    s.narrow = { ...s.narrow };
+    if (outcome === 'crash') s.narrow.hi = step.mid;
+    else s.narrow.lo = step.mid;
   } else if (step.kind === 'verify') {
     s.phase = 'done';
     const culprit = s.suspects[0];
@@ -140,15 +172,75 @@ function record(state, outcome, info = {}) {
 
 function undo(state) {
   const last = state.history[state.history.length - 1];
+  // Narrowing started but nothing answered yet: go back to the group result.
+  if (state.phase === 'narrow' && (!last || last.kind !== 'narrow')) return cancelNarrow(state);
+  if (state.phase === 'done' && state.result && state.result.kind === 'member' && (!last || last.kind !== 'narrow')) return cancelNarrow(state);
   if (!last) return state;
   const s = { ...state, history: state.history.slice(0, -1), suspects: last.suspectsBefore, cleared: last.clearedBefore, phase: last.phaseBefore, result: null };
+  if (last.kind === 'narrow') s.narrow = { ...state.narrow, ...last.narrowBefore };
+  else s.narrow = null;
   return next(s);
+}
+
+/** Dependency order of a group's mods: a mod comes after the group mods it needs (profile order otherwise). */
+function groupOrder(packs, mods) {
+  const byKey = new Map(mods.filter((m) => m.pack).map((m) => [m.key, m]));
+  const inGroup = new Map(packs.map((p) => [p.toLowerCase(), p]));
+  const needs = {};
+  const bases = patchBases(packs);
+  for (const p of packs) {
+    const k = p.toLowerCase();
+    const m = byKey.get(k);
+    const set = new Set(((m && m.dependencies) || []).map((d) => d.toLowerCase()).filter((d) => inGroup.has(d) && d !== k));
+    if (bases.has(k)) set.add(bases.get(k)); // a patch needs its base
+    needs[inGroup.get(k)] = [...set].map((d) => inGroup.get(d));
+  }
+  const order = [];
+  const done = new Set();
+  const visit = (p, stack) => {
+    if (done.has(p) || stack.has(p)) return;
+    stack.add(p);
+    for (const d of needs[p]) visit(d, stack);
+    done.add(p);
+    order.push(p);
+  };
+  for (const p of packs) visit(p, new Set());
+  return { order, needs };
+}
+
+function closure(n, pack, dir) {
+  const out = new Set();
+  const walk = (p) => {
+    const nextOnes = dir === 'needs' ? n.needs[p] || [] : n.order.filter((q) => (n.needs[q] || []).includes(p));
+    for (const q of nextOnes) if (!out.has(q)) { out.add(q); walk(q); }
+  };
+  walk(pack);
+  return n.order.filter((p) => out.has(p));
+}
+const needsOf = (n, p) => closure(n, p, 'needs');
+const dependentsOf = (n, p) => closure(n, p, 'dependents');
+
+/** Start narrowing down inside the group the bisect ended on. */
+function narrow(state, mods) {
+  const r = state.result;
+  if (!r || r.kind !== 'found' || r.cluster == null) throw new Error('Narrowing needs a confirmed culprit group');
+  const packs = state.clusters[r.cluster].packs;
+  if (packs.length < 2) throw new Error('The group has only one mod');
+  const { order, needs } = groupOrder(packs, mods);
+  const s = { ...state, phase: 'narrow', narrow: { cluster: r.cluster, order, needs, lo: 0, hi: order.length, prevResult: r }, result: null };
+  return next(s);
+}
+
+function cancelNarrow(state) {
+  if (!state.narrow) return state;
+  const history = state.history.filter((h) => h.kind !== 'narrow');
+  return { ...state, history, phase: 'done', step: null, result: state.narrow.prevResult, narrow: null };
 }
 
 /** Packs enabled in the current test. */
 function testPacks(state) {
   if (!state.step) return [];
-  return state.step.test.flatMap((i) => state.clusters[i].packs);
+  return [...state.step.test.flatMap((i) => state.clusters[i].packs), ...(state.step.extra || [])];
 }
 
 /** Profile entries with only the current test's packs enabled (order kept). */
@@ -160,16 +252,33 @@ function testEntries(state, entries) {
 function view(state) {
   if (!state) return null;
   const suspects = state.suspects.flatMap((i) => state.clusters[i].packs);
+  const n = state.narrow;
+  const r = state.result;
+  let culpritPacks = [];
+  let disablePacks = [];
+  if (r && r.kind === 'member') {
+    culpritPacks = [r.member];
+    disablePacks = [r.member, ...(r.dependents || [])];
+  } else if (r && r.cluster != null) {
+    culpritPacks = state.clusters[r.cluster].packs;
+    disablePacks = culpritPacks;
+  }
+  let stepsLeft = 0;
+  if (state.phase === 'narrow') stepsLeft = Math.ceil(Math.log2(Math.max(2, n.hi - n.lo)));
+  else if (state.phase !== 'done') stepsLeft = Math.ceil(Math.log2(Math.max(1, state.suspects.length))) + 1 + (state.phase === 'vanilla' ? 1 : 0);
   return {
     ...state,
     testPacks: testPacks(state),
-    suspectPacks: suspects,
-    suspectCount: suspects.length,
+    suspectPacks: n && state.phase === 'narrow' ? n.order.slice(n.lo, n.hi) : suspects,
+    suspectCount: n && state.phase === 'narrow' ? n.hi - n.lo : suspects.length,
     clearedCount: modCount(state, state.cleared),
     totalCount: modCount(state, state.clusters.map((_, i) => i)),
-    stepsLeft: state.phase === 'done' ? 0 : Math.ceil(Math.log2(Math.max(1, state.suspects.length))) + 1 + (state.phase === 'vanilla' ? 1 : 0),
-    culpritPacks: state.result && state.result.cluster != null ? state.clusters[state.result.cluster].packs : [],
+    stepsLeft,
+    culpritPacks,
+    disablePacks,
+    canNarrow: !!(r && r.kind === 'found' && r.cluster != null && state.clusters[r.cluster].packs.length > 1),
+    narrowSteps: r && r.kind === 'found' && r.cluster != null ? Math.ceil(Math.log2(Math.max(2, state.clusters[r.cluster].packs.length))) : 0,
   };
 }
 
-module.exports = { create, record, undo, next, testPacks, testEntries, view, clustersFor };
+module.exports = { create, record, undo, next, narrow, cancelNarrow, testPacks, testEntries, view, clustersFor, groupOrder };

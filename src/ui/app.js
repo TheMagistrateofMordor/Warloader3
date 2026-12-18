@@ -969,21 +969,42 @@ function renderBisect() {
   }
 
   const history = b.history.length
-    ? `<ul class="steps">${b.history.map((h, i) => `<li><span>Round ${i + 1}</span><span>${h.kind === 'vanilla' ? 'No mods' : h.kind === 'verify' ? `Everything except the suspect (${h.tested} mods)` : `${h.tested} mods enabled`}${h.crash ? ` <span class="muted">· ${esc(h.crash.kind)}${h.crash.where ? ' at ' + esc(h.crash.where) : ''}</span>` : ''}</span><span class="${h.outcome}">${h.outcome === 'crash' ? 'Crashed' : 'Worked'}</span></li>`).join('')}</ul>`
+    ? `<ul class="steps">${b.history.map((h, i) => `<li><span>Round ${i + 1}</span><span>${h.kind === 'vanilla' ? 'No mods' : h.kind === 'verify' ? `Everything except the suspect (${h.tested} mods)` : h.kind === 'narrow' ? `Inside the group: ${h.tested} mods enabled` : `${h.tested} mods enabled`}${h.crash ? ` <span class="muted">· ${esc(h.crash.kind)}${h.crash.where ? ' at ' + esc(h.crash.where) : ''}</span>` : ''}</span><span class="${h.outcome}">${h.outcome === 'crash' ? 'Crashed' : 'Worked'}</span></li>`).join('')}</ul>`
     : '';
 
   if (b.phase === 'done') {
     const r = b.result || {};
     const culprit = b.culpritPacks || [];
+    const off = b.disablePacks || [];
+    const titled = (p) => `${esc(p)}${S.mods.get(keyOf(p)) && S.mods.get(keyOf(p)).title ? ` <span class="muted">· ${esc(S.mods.get(keyOf(p)).title)}</span>` : ''}`;
+    const heading = {
+      found: culprit.length > 1 ? 'Found the <span class="serif">regiment.</span>' : 'Found the <span class="serif">traitor.</span>',
+      member: 'Found the <span class="serif">traitor.</span>',
+      vanilla: 'Not a <span class="serif">mod.</span>',
+      unsure: 'A <span class="serif">suspect,</span> not the only one.',
+    }[r.kind] || 'No single <span class="serif">culprit.</span>';
+    let body = '';
+    if (r.kind === 'member') {
+      body = `<div><p class="eyebrow">The mod</p><div class="packlist">${titled(r.member)}</div></div>
+        ${r.needs && r.needs.length ? `<div><p class="eyebrow">It needs (these work fine on their own)</p><div class="packlist">${r.needs.map(titled).join('<br>')}</div></div>` : ''}
+        ${r.dependents && r.dependents.length ? `<div><p class="eyebrow">Mods that need it (they are switched off with it, or they would crash the game too)</p><div class="packlist">${r.dependents.map(titled).join('<br>')}</div></div>` : ''}`;
+    } else if (culprit.length) {
+      body = `<div><p class="eyebrow">${culprit.length > 1 ? `These ${culprit.length} mods belong together (dependencies / patches)` : 'The mod'}</p><div class="packlist">${culprit.map(titled).join('<br>')}</div></div>
+        ${b.canNarrow ? `<p>The bisect stops at groups, because switching off part of a group can crash the game by itself. <b>Narrow down</b> tests the group mod by mod in dependency order (every mod together with what it needs) and finds the one that causes the crash in about ${b.narrowSteps} more launch${b.narrowSteps === 1 ? '' : 'es'}.</p>` : ''}`;
+    }
     panel.innerHTML = `<div class="bisect">
       <p class="eyebrow">Crash bisect · finished after ${b.history.length} launch${b.history.length === 1 ? '' : 'es'}</p>
-      <div class="result ${r.kind === 'found' ? 'found' : ''}">
-        <h2>${r.kind === 'found' ? 'Found the <span class="serif">traitor.</span>' : r.kind === 'vanilla' ? 'Not a <span class="serif">mod.</span>' : r.kind === 'unsure' ? 'A <span class="serif">suspect,</span> not the only one.' : 'No single <span class="serif">culprit.</span>'}</h2>
+      <div class="result ${r.kind === 'found' || r.kind === 'member' ? 'found' : ''}">
+        <h2>${heading}</h2>
         <p>${esc(r.reason || '')}</p>
       </div>
-      ${culprit.length ? `<div><p class="eyebrow">${culprit.length > 1 ? 'These mods belong together (dependencies / patches)' : 'The mod'}</p><div class="packlist">${culprit.map((p) => `${esc(p)}${S.mods.get(keyOf(p)) && S.mods.get(keyOf(p)).title ? ` <span class="muted">· ${esc(S.mods.get(keyOf(p)).title)}</span>` : ''}`).join('<br>')}</div></div>` : ''}
+      ${body}
       <div class="row">
-        ${culprit.length ? '<button class="btn primary" id="bDisable">Disable in profile</button>' : ''}
+        ${b.canNarrow ? `<button class="btn primary" id="bNarrow">Narrow down within this group <span class="arrow">↗</span></button>` : ''}
+        ${off.length ? `<button class="btn ${b.canNarrow ? 'outline' : 'primary'}" id="bDisable">Disable ${off.length > 1 ? `${off.length} mods` : 'it'} in profile</button>` : ''}
+        ${r.kind === 'member' ? '<button class="btn ghost" id="bBackGroup" title="Show the whole group again">Back to the group result</button>' : ''}
+      </div>
+      <div class="row">
         <button class="btn outline" id="bFinishRestore">Finish and write my profile to used_mods.txt</button>
         <button class="btn ghost" id="bFinish">Finish without writing</button>
         <button class="btn ghost" id="bUndo">Undo last answer</button>
@@ -995,7 +1016,21 @@ function renderBisect() {
       try {
         const st = await api(wl.bisectDisableCulprit);
         applyState(st);
-        toast(`Disabled ${culprit.length} mod${culprit.length > 1 ? 's' : ''} in <b>${esc(b.profile)}</b>.`);
+        toast(`Disabled ${off.length} mod${off.length > 1 ? 's' : ''} in <b>${esc(b.profile)}</b>.`);
+      } catch (e) { fail(e); }
+    };
+    const n = $('#bNarrow');
+    if (n) n.onclick = async () => {
+      try {
+        S.state.bisect = await api(wl.bisectNarrow);
+        renderBisect();
+      } catch (e) { fail(e); }
+    };
+    const bg = $('#bBackGroup');
+    if (bg) bg.onclick = async () => {
+      try {
+        S.state.bisect = await api(wl.bisectCancelNarrow);
+        renderBisect();
       } catch (e) { fail(e); }
     };
     $('#bFinishRestore').onclick = () => stopBisect(true);
@@ -1003,6 +1038,8 @@ function renderBisect() {
     $('#bUndo').onclick = bisectUndo;
     return;
   }
+
+  if (b.phase === 'narrow') return renderNarrow(b, panel, history);
 
   const step = b.step || {};
   const round = b.history.length + 1;
@@ -1030,6 +1067,10 @@ function renderBisect() {
     </div>
     ${history}
   </div>`;
+  wireRunning(b, round);
+}
+
+function wireRunning(b, round) {
   $('#bLaunch').onclick = bisectLaunch;
   $('#bWrite').onclick = async () => {
     try {
@@ -1048,6 +1089,41 @@ function renderBisect() {
     });
     if (r) stopBisect(r === 'restore');
   };
+}
+
+function renderNarrow(b, panel, history) {
+  const n = b.narrow;
+  const step = b.step || {};
+  const round = b.history.length + 1;
+  const total = n.order.length;
+  const status = (i) => {
+    if (i < n.lo) return '<span class="ok">works</span>';
+    if (i >= n.hi) return '<span class="muted">not the cause</span>';
+    return '<span style="color:var(--warn)">suspect</span>';
+  };
+  const needs = (p) => (n.needs[p] || []).length ? ` <span class="muted">needs ${n.needs[p].map(esc).join(', ')}</span>` : '';
+  panel.innerHTML = `<div class="bisect">
+    <p class="eyebrow">Narrowing down · round ${round} · about ${b.stepsLeft} launch${b.stepsLeft === 1 ? '' : 'es'} to go</p>
+    <h2>${n.hi - n.lo} of ${total} <span class="serif">group mods</span> left.</h2>
+    <div class="meter" title="${n.lo} work · ${n.hi - n.lo} suspects"><div class="cleared" style="width:${(n.lo / total) * 100}%"></div><div class="suspect" style="left:${(n.lo / total) * 100}%;width:${((n.hi - n.lo) / total) * 100}%"></div></div>
+    <p>This round enables the ${b.clearedCount} cleared mods plus the <b>first ${step.mid} of the ${total}</b> mods in the group, in dependency order: a mod is only enabled together with everything it needs. ${esc(MODE_HINT[b.mode] || '')}</p>
+    <div><p class="eyebrow">The group, in dependency order</p>
+      <ul class="steps">${n.order.map((p, i) => `<li><span>${i < step.mid ? '<b style="color:var(--gold-bright)">ON</b>' : '<span class="muted">off</span>'}</span><span>${esc(p)}${needs(p)}</span><span>${status(i)}</span></li>`).join('')}</ul>
+    </div>
+    <div class="row">
+      <button class="btn primary" id="bLaunch">Launch test ${round} <span class="arrow">↗</span></button>
+      <button class="btn ghost" id="bWrite" title="Write the reduced used_mods.txt and start the game yourself">Only write used_mods.txt</button>
+    </div>
+    <div class="row">
+      <span class="muted">Then tell Warloader3 what happened:</span>
+      <button class="btn danger" id="bCrash">It crashed</button>
+      <button class="btn outline" id="bOk">It worked</button>
+      <button class="btn ghost" id="bUndo">${b.history.length && b.history[b.history.length - 1].kind === 'narrow' ? 'Undo last answer' : 'Back to the group result'}</button>
+      <button class="btn ghost" id="bStop">Stop bisect</button>
+    </div>
+    ${history}
+  </div>`;
+  wireRunning(b, round);
 }
 
 async function startBisect() {

@@ -36,6 +36,8 @@ contextBridge.exposeInMainWorld('wl', {
   bisectUndo: call('bisect:undo'),
   bisectStop: call('bisect:stop'),
   bisectDisableCulprit: call('bisect:disableCulprit'),
+  bisectNarrow: call('bisect:narrow'),
+  bisectCancelNarrow: call('bisect:cancelNarrow'),
   onProgress: (fn) => ipcRenderer.on('scan:progress', (_e, p) => fn(p)),
   onGameStarted: (fn) => ipcRenderer.on('game:started', (_e, p) => fn(p)),
   onGameExited: (fn) => ipcRenderer.on('game:exited', (_e, p) => fn(p)),

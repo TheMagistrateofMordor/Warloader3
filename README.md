@@ -51,6 +51,7 @@ Warloader3 reads your installation directly (packs, Workshop folders, Steam's ow
 
 **Crash hunt**
 - **Crash bisect**: finds the mod that crashes the game in about log₂(mods) launches (8–10 for 240 mods). Each round Warloader3 writes a reduced `used_mods.txt`, starts the game, notices when it exits and whether a crash dump was written, and asks *crashed or worked?*. Mods that depend on each other (declared dependencies, patches and their base) are always switched together, because disabling half a pair crashes the game by itself. Optional first round without any mods rules out Proton, drivers and game files; the last round confirms the suspect by starting everything *except* it. Progress survives a restart of Warloader3; your profile is never changed until you choose *Disable in profile*.
+- **Narrow down within a group**: when the bisect ends on a group of mods that belong together (a framework with its sub-mods, a patch with its base), *Narrow down* tests the group mod by mod in about log₂(group size) more launches. The group is put in dependency order (every mod after the mods it needs), and each test enables the first *n* mods of that order, so a mod is never started without its dependencies. The result names the mod, the mods it needs (which worked on their own), and the mods that need it; *Disable in profile* then switches off only that mod and the mods that depend on it.
 - **Crash reports**: every `crash_report/*.mdmp` decoded: exception (access violation reading/writing/executing), the module and offset, a plain-language hint (*null pointer: usually a mod referencing a database record that does not exist*, *code outside every module: usually a broken hook from a native-code mod*), the mod DLLs loaded at the time, and the mods updated in the 48 hours before.
 - After every launch from Warloader3 you get a note when the game exits, with the crash dump if there is one.
 
@@ -118,7 +119,7 @@ Warloader3's own data lives in `~/.config/warloader3` (profiles, settings, `used
 
 Ideas for next versions, roughly by value:
 
-1. **Narrow down inside a group.** When the bisect ends on a group of mods that depend on each other, bisect further over the group's leaf mods while keeping their dependencies on.
+1. **Two-mod crashes.** When every group works on its own but the full set crashes, search for the pair that only crashes together.
 2. **Continue campaign.** CA's launcher starts saves with `game_startup_mode campaign_load "<save>" ;`. Offer *Continue* with the newest save, and warn when the save was made with a different mod set.
 3. **Save-game safety.** Back up the save folder automatically before launching with a changed mod set.
 4. **Row-level DB conflicts.** Today conflicts are file-level. With RPFM schemas, detect the same primary key in different table files (the silent kind of conflict).
@@ -137,7 +138,7 @@ Warloader3 is een modmanager voor Total War: WARHAMMER III, eerst voor Linux (St
 
 De **laadvolgorde** wordt automatisch gesorteerd: alfabetisch, patches boven hun basismod en afhankelijkheden boven de mods die ze nodig hebben. Klik op het nummer van een mod om zelf een positie in te typen; die mod blijft dan op die plek staan (◆). Met `Ctrl+↑` en `Ctrl+↓` schuif je de geselecteerde mod een plek op.
 
-**Crash hunt** zoekt de mod die het spel laat crashen. Elke ronde zet de helft van de verdachten uit en start het spel; jij zegt of het crashte. Mods die van elkaar afhangen gaan altijd samen aan of uit. Na ongeveer 8 tot 10 starts blijft de dader over. De crashdumps van het spel worden ook uitgelezen: wat voor crash, in welke module en welke mods kort ervoor zijn bijgewerkt.
+**Crash hunt** zoekt de mod die het spel laat crashen. Elke ronde zet de helft van de verdachten uit en start het spel; jij zegt of het crashte. Mods die van elkaar afhangen gaan altijd samen aan of uit. Na ongeveer 8 tot 10 starts blijft de dader over. Is dat een groep mods die bij elkaar horen (een framework met submods, een patch met zijn basismod), dan zoekt **Verfijnen binnen de groep** in een paar extra starts de ene mod die het veroorzaakt. Elke mod gaat daarbij alleen aan samen met de mods die hij nodig heeft. De crashdumps van het spel worden ook uitgelezen: wat voor crash, in welke module en welke mods kort ervoor zijn bijgewerkt.
 
 De **compatibiliteitscontrole** waarschuwt voor:
 - mods die in de lijst staan maar weg zijn (die laten het spel kort na de start crashen);
