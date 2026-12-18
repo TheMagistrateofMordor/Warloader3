@@ -255,3 +255,58 @@ test('narrowing inside a group finds the member and keeps every mod with what it
     assert.equal(u.narrow, null);
   }
 });
+
+test('partner search finds two mods that only crash together', () => {
+  const ms = [];
+  const entries = [];
+  const mk = (pack, deps = []) => { ms.push({ key: pack, pack, dependencies: deps }); entries.push({ pack, enabled: true }); };
+  mk('base_framework.pack');
+  mk('sub_a.pack', ['base_framework.pack']);
+  mk('sub_b.pack', ['base_framework.pack']);
+  mk('sub_c.pack', ['sub_b.pack']);
+  for (let i = 0; i < 60; i++) mk(`m${String(i).padStart(2, '0')}.pack`);
+  const play = (rule, narrowFirst) => {
+    let s = bisect.create({ profile: 'p', entries, mods: ms });
+    const run = () => {
+      while (s.phase !== 'done') {
+        const on = bisect.testPacks(s);
+        for (const p of on) for (const d of ms.find((m) => m.pack === p).dependencies) assert.ok(on.includes(d), `${p} without ${d}`);
+        s = bisect.record(s, s.step.kind !== 'vanilla' && rule.every((x) => on.includes(x)) ? 'crash' : 'ok');
+      }
+    };
+    run();
+    if (narrowFirst) { s = bisect.narrow(s, ms); run(); }
+    assert.ok(bisect.view(s).canPartner);
+    s = bisect.partner(s, ms);
+    run();
+    return s;
+  };
+  // two plain mods
+  let s = play(['m05.pack', 'm44.pack']);
+  assert.equal(s.result.kind, 'pair');
+  assert.deepEqual([...bisect.view(s).culpritPacks].sort(), ['m05.pack', 'm44.pack']);
+  const ch = bisect.view(s).disableChoices;
+  assert.deepEqual([ch.culprit.length, ch.partner.length], [1, 1]);
+  // partner inside a group is narrowed down to the one mod
+  s = play(['sub_c.pack', 'm30.pack']);
+  assert.equal(s.result.kind, 'pair');
+  assert.ok(bisect.view(s).culpritPacks.includes('sub_c.pack'));
+  assert.ok(!bisect.view(s).culpritPacks.includes('sub_a.pack'));
+  // two siblings inside one group
+  s = play(['sub_a.pack', 'sub_c.pack'], true);
+  assert.equal(s.result.kind, 'pair');
+  assert.deepEqual([...bisect.view(s).culpritPacks].sort(), ['sub_a.pack', 'sub_c.pack']);
+  // crashes on its own: no partner
+  s = play(['m12.pack']);
+  assert.equal(s.result.kind, 'found');
+  assert.ok(s.result.aloneConfirmed);
+  assert.ok(!bisect.view(s).canPartner);
+  // three mods needed: inconclusive
+  s = play(['m01.pack', 'm02.pack', 'm59.pack']);
+  assert.equal(s.result.kind, 'inconclusive');
+  // undo all the way back to the result before the partner search
+  s = play(['m05.pack', 'm44.pack']);
+  while (s.partner) s = bisect.undo(s);
+  assert.equal(s.result.kind, 'found');
+  assert.equal(s.history.filter((h) => ['alone', 'partner', 'pairConfirm', 'partnerNarrow'].includes(h.kind)).length, 0);
+});

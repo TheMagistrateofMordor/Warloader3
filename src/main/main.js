@@ -446,10 +446,21 @@ function registerIpc() {
     store.setBisect(bisect.cancelNarrow(store.state.bisect));
     return bview();
   });
-  h('bisect:disableCulprit', () => {
+  h('bisect:partner', () => {
+    store.setBisect(bisect.partner(store.state.bisect, scanResult.mods));
+    return bview();
+  });
+  h('bisect:cancelPartner', () => {
+    store.setBisect(bisect.cancelPartner(store.state.bisect));
+    return bview();
+  });
+  h('bisect:disableCulprit', (which) => {
     const b = store.state.bisect;
-    if (!b || !b.result || b.result.cluster == null) throw new Error('No culprit found yet');
-    const off = new Set(bisect.view(b).disablePacks.map((x) => x.toLowerCase()));
+    if (!b || !b.result) throw new Error('No culprit found yet');
+    const v = bisect.view(b);
+    const list = which && v.disableChoices ? v.disableChoices[which] : v.disablePacks;
+    if (!list || !list.length) throw new Error('No culprit found yet');
+    const off = new Set(list.map((x) => x.toLowerCase()));
     const p = store.state.profiles[b.profile];
     let entries = p.entries.map((e) => (off.has(e.pack.toLowerCase()) ? { ...e, enabled: false, pin: undefined } : e));
     if (p.autoSort !== false) entries = sortSmart(entries, scanResult.mods);

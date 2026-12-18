@@ -12,6 +12,13 @@
 // needs), so every prefix of that order can be enabled safely. "Cleared + no group mods" works and
 // "cleared + the whole group" crashes; a binary search over the prefix length finds the first mod that
 // makes it crash. That mod is the culprit (together with the mods it needs, which worked on their own).
+//
+// Partner search (two mods that only crash together): the bisect always finds one mod of such a pair,
+// because the other one sits among the cleared mods. First the culprit is started alone (with only what
+// it needs). Crashes: no partner involved. Works: the other groups are halved, each test being "culprit +
+// half of the candidates", until one partner is left; a last test with only the two confirms it. Groups
+// that already worked together with the culprit in an earlier round are no candidates. When the partner
+// is a group, it is narrowed down like above: culprit + a prefix of the group's dependency order.
 
 const { patchBases } = require('./sort');
 
@@ -88,6 +95,7 @@ function next(state) {
     s.step = null;
     return s;
   }
+  if (s.phase === 'partner') return nextPartner(s);
   if (s.phase === 'narrow') {
     const n = s.narrow;
     if (n.hi - n.lo <= 1) {
@@ -135,8 +143,11 @@ function record(state, outcome, info = {}) {
   const step = s.step;
   s.history.push({
     kind: step.kind,
-    tested: modCount(s, step.test) + (step.extra ? step.extra.length : 0),
+    tested: testPacks(s).length,
+    test: [...step.test],
+    extra: step.extra ? [...step.extra] : null,
     narrowBefore: s.narrow ? { lo: s.narrow.lo, hi: s.narrow.hi } : null,
+    partnerBefore: s.partner ? { stage: s.partner.stage, candidates: s.partner.candidates, pn: s.partner.pn || null } : null,
     suspectsBefore: [...s.suspects],
     clearedBefore: [...s.cleared],
     phaseBefore: s.phase,
@@ -160,6 +171,8 @@ function record(state, outcome, info = {}) {
     s.narrow = { ...s.narrow };
     if (outcome === 'crash') s.narrow.hi = step.mid;
     else s.narrow.lo = step.mid;
+  } else if (PARTNER_KINDS.has(step.kind)) {
+    recordPartner(s, step, outcome);
   } else if (step.kind === 'verify') {
     s.phase = 'done';
     const culprit = s.suspects[0];
@@ -170,14 +183,19 @@ function record(state, outcome, info = {}) {
   return next(s);
 }
 
+const PARTNER_KINDS = new Set(['alone', 'partner', 'pairConfirm', 'partnerNarrow']);
+
 function undo(state) {
   const last = state.history[state.history.length - 1];
+  // Partner search started but nothing of it answered yet: back to the result it started from.
+  if (state.partner && (!last || !PARTNER_KINDS.has(last.kind))) return cancelPartner(state);
   // Narrowing started but nothing answered yet: go back to the group result.
-  if (state.phase === 'narrow' && (!last || last.kind !== 'narrow')) return cancelNarrow(state);
-  if (state.phase === 'done' && state.result && state.result.kind === 'member' && (!last || last.kind !== 'narrow')) return cancelNarrow(state);
+  if (state.narrow && (!last || last.kind !== 'narrow')
+    && (state.phase === 'narrow' || (state.phase === 'done' && state.result && state.result.kind === 'member'))) return cancelNarrow(state);
   if (!last) return state;
   const s = { ...state, history: state.history.slice(0, -1), suspects: last.suspectsBefore, cleared: last.clearedBefore, phase: last.phaseBefore, result: null };
   if (last.kind === 'narrow') s.narrow = { ...state.narrow, ...last.narrowBefore };
+  else if (PARTNER_KINDS.has(last.kind)) s.partner = { ...state.partner, ...last.partnerBefore };
   else s.narrow = null;
   return next(s);
 }
@@ -237,10 +255,153 @@ function cancelNarrow(state) {
   return { ...state, history, phase: 'done', step: null, result: state.narrow.prevResult, narrow: null };
 }
 
+// ---------- partner search ----------
+
+/** The packs that make up the found culprit (with what it needs) and the label used for it. */
+function culpritOf(state, r = state.result) {
+  if (r.kind === 'member') return { packs: [...r.needs, r.member], main: [r.member] };
+  return { packs: [...state.clusters[r.cluster].packs], main: [...state.clusters[r.cluster].packs] };
+}
+
+/** Everything that could be the partner: the other groups, and for a single mod its siblings in the group. */
+function partnerUnits(state, r, mods) {
+  const units = [];
+  state.clusters.forEach((c, i) => {
+    if (i === r.cluster) return;
+    const u = { packs: [...c.packs], main: [...c.packs] };
+    if (c.packs.length > 1 && mods) u.group = groupOrder(c.packs, mods);
+    units.push(u);
+  });
+  if (r.kind === 'member' && state.narrow) {
+    const n = state.narrow;
+    const own = new Set([...r.needs, r.member]);
+    for (const p of n.order) if (!own.has(p)) units.push({ packs: [...needsOf(n, p), p], main: [p], sibling: true });
+  }
+  return units;
+}
+
+/** Packs enabled by a history entry, when it recorded them. */
+function entryPacks(state, h) {
+  if (!h.test) return null;
+  return new Set([...h.test.flatMap((i) => state.clusters[i].packs), ...(h.extra || [])].map((p) => p.toLowerCase()));
+}
+
+/** Start testing whether the culprit needs a partner. */
+function partner(state, mods) {
+  const r = state.result;
+  if (!r || (r.kind !== 'found' && r.kind !== 'member')) throw new Error('The partner search needs a found culprit');
+  if (r.aloneConfirmed) throw new Error('This culprit already crashes on its own');
+  const culprit = culpritOf(state, r);
+  const s = { ...state, phase: 'partner', result: null, partner: { stage: 'alone', culprit, units: partnerUnits(state, r, mods), candidates: [], prevResult: r } };
+  return next(s);
+}
+
+function cancelPartner(state) {
+  if (!state.partner) return state;
+  const history = state.history.filter((h) => !PARTNER_KINDS.has(h.kind));
+  return { ...state, history, phase: 'done', step: null, result: state.partner.prevResult, partner: null };
+}
+
+const unitCount = (p, idxs) => idxs.reduce((n, i) => n + p.units[i].main.length, 0);
+
+function nextPartner(s) {
+  const p = s.partner;
+  const base = p.culprit.packs;
+  if (p.stage === 'alone') {
+    s.step = { kind: 'alone', test: [], extra: [...base] };
+    return s;
+  }
+  if (p.stage === 'pnarrow') {
+    const g = p.pn;
+    if (g.hi - g.lo <= 1) {
+      const member = g.order[g.hi - 1];
+      const u = p.units[p.candidates[0]];
+      s.phase = 'done';
+      s.step = null;
+      s.result = {
+        kind: 'pair',
+        reason: `Each of them works without the other; started together, with nothing else, they crash. Of the partner's group (${u.main.length} mods) it is this one${needsOf(g, member).length ? ', together with what it needs' : ''}.`,
+        culprit: p.culprit,
+        partner: { packs: [...needsOf(g, member), member], main: [member], needs: needsOf(g, member), dependents: dependentsOf(g, member), group: u.main },
+        prevResult: p.prevResult,
+      };
+      return s;
+    }
+    const mid = Math.floor((g.lo + g.hi) / 2);
+    s.step = { kind: 'partnerNarrow', test: [], extra: [...base, ...g.order.slice(0, mid)], mid };
+    return s;
+  }
+  if (p.stage === 'confirm') {
+    const u = p.units[p.candidates[0]];
+    s.step = { kind: 'pairConfirm', test: [], extra: [...base, ...u.packs] };
+    return s;
+  }
+  if (p.candidates.length === 0) {
+    s.phase = 'done';
+    s.step = null;
+    s.result = { kind: 'inconclusive', fromPartner: true, reason: 'On its own the suspect works, and every other mod has already worked together with it. The crash needs three or more mods together, or it does not happen every time.' };
+    return s;
+  }
+  if (p.candidates.length === 1) {
+    s.partner = { ...p, stage: 'confirm' };
+    return nextPartner(s);
+  }
+  // First half by number of mods, load order kept.
+  const total = unitCount(p, p.candidates);
+  const half = [];
+  let n = 0;
+  for (const i of p.candidates) {
+    if (half.length && n + p.units[i].main.length / 2 > total / 2) break;
+    half.push(i);
+    n += p.units[i].main.length;
+  }
+  if (half.length === p.candidates.length) half.pop();
+  s.step = { kind: 'partner', test: [], extra: [...base, ...half.flatMap((i) => p.units[i].packs)], half };
+  return s;
+}
+
+function recordPartner(s, step, outcome) {
+  const p = { ...s.partner };
+  s.partner = p;
+  if (step.kind === 'alone') {
+    if (outcome === 'crash') {
+      s.phase = 'done';
+      const prev = p.prevResult;
+      s.result = { ...prev, aloneConfirmed: true, reason: `${prev.reason} Started on its own, with only what it needs, it crashes too: no other mod is involved.` };
+      return;
+    }
+    // Works alone: a partner is needed. Skip every unit that already worked together with the culprit.
+    const culprit = p.culprit.packs.map((x) => x.toLowerCase());
+    const worked = s.history.filter((h) => h.outcome === 'ok').map((h) => entryPacks(s, h)).filter((set) => set && culprit.every((c) => set.has(c)));
+    p.candidates = p.units.map((_, i) => i).filter((i) => !worked.some((set) => p.units[i].packs.every((x) => set.has(x.toLowerCase()))));
+    p.stage = 'search';
+  } else if (step.kind === 'partner') {
+    p.candidates = outcome === 'crash' ? step.half : p.candidates.filter((i) => !step.half.includes(i));
+  } else if (step.kind === 'partnerNarrow') {
+    p.pn = { ...p.pn };
+    if (outcome === 'crash') p.pn.hi = step.mid;
+    else p.pn.lo = step.mid;
+  } else if (step.kind === 'pairConfirm') {
+    const u = p.units[p.candidates[0]];
+    if (outcome === 'crash' && u.group && u.group.order.length > 1) {
+      // The partner is a group: find the mod in it (culprit alone works, culprit + whole group crashes).
+      p.stage = 'pnarrow';
+      p.pn = { order: u.group.order, needs: u.group.needs, lo: 0, hi: u.group.order.length };
+      return;
+    }
+    s.phase = 'done';
+    s.result = outcome === 'crash'
+      ? { kind: 'pair', reason: 'Each of them works without the other; started together, with nothing else, they crash.', culprit: p.culprit, partner: u, prevResult: p.prevResult }
+      : { kind: 'inconclusive', fromPartner: true, reason: 'These two together, with nothing else, did not crash. The crash needs a third mod, or it does not happen every time.', culprit: p.culprit, partner: u };
+  }
+}
+
 /** Packs enabled in the current test. */
 function testPacks(state) {
   if (!state.step) return [];
-  return [...state.step.test.flatMap((i) => state.clusters[i].packs), ...(state.step.extra || [])];
+  const seen = new Set();
+  return [...state.step.test.flatMap((i) => state.clusters[i].packs), ...(state.step.extra || [])]
+    .filter((p) => (seen.has(p.toLowerCase()) ? false : seen.add(p.toLowerCase())));
 }
 
 /** Profile entries with only the current test's packs enabled (order kept). */
@@ -256,7 +417,17 @@ function view(state) {
   const r = state.result;
   let culpritPacks = [];
   let disablePacks = [];
-  if (r && r.kind === 'member') {
+  let disableChoices = null;
+  if (r && r.kind === 'pair') {
+    const base = r.prevResult;
+    const own = base.kind === 'member' ? [base.member, ...(base.dependents || [])] : r.culprit.main;
+    let other = r.partner.main;
+    if (r.partner.dependents) other = [...r.partner.main, ...r.partner.dependents];
+    else if (r.partner.sibling && n) other = [...r.partner.main, ...dependentsOf(n, r.partner.main[0])];
+    const ownSet = new Set(r.culprit.packs);
+    disableChoices = { culprit: own, partner: other.filter((x) => !ownSet.has(x)) };
+    culpritPacks = [...r.culprit.main, ...r.partner.main];
+  } else if (r && r.kind === 'member') {
     culpritPacks = [r.member];
     disablePacks = [r.member, ...(r.dependents || [])];
   } else if (r && r.cluster != null) {
@@ -264,7 +435,13 @@ function view(state) {
     disablePacks = culpritPacks;
   }
   let stepsLeft = 0;
-  if (state.phase === 'narrow') stepsLeft = Math.ceil(Math.log2(Math.max(2, n.hi - n.lo)));
+  const pt = state.partner;
+  if (state.phase === 'partner') {
+    stepsLeft = pt.stage === 'alone' ? 2 + Math.ceil(Math.log2(Math.max(1, pt.units.length)))
+      : pt.stage === 'confirm' ? 1
+        : pt.stage === 'pnarrow' ? Math.ceil(Math.log2(Math.max(2, pt.pn.hi - pt.pn.lo)))
+          : 1 + Math.ceil(Math.log2(Math.max(1, pt.candidates.length)));
+  } else if (state.phase === 'narrow') stepsLeft = Math.ceil(Math.log2(Math.max(2, n.hi - n.lo)));
   else if (state.phase !== 'done') stepsLeft = Math.ceil(Math.log2(Math.max(1, state.suspects.length))) + 1 + (state.phase === 'vanilla' ? 1 : 0);
   return {
     ...state,
@@ -276,9 +453,12 @@ function view(state) {
     stepsLeft,
     culpritPacks,
     disablePacks,
+    disableChoices,
+    canPartner: !!(r && (r.kind === 'found' || r.kind === 'member') && !r.aloneConfirmed),
+    partnerCandidates: pt && state.phase === 'partner' ? pt.candidates.map((i) => pt.units[i].main).flat().length : 0,
     canNarrow: !!(r && r.kind === 'found' && r.cluster != null && state.clusters[r.cluster].packs.length > 1),
     narrowSteps: r && r.kind === 'found' && r.cluster != null ? Math.ceil(Math.log2(Math.max(2, state.clusters[r.cluster].packs.length))) : 0,
   };
 }
 
-module.exports = { create, record, undo, next, narrow, cancelNarrow, testPacks, testEntries, view, clustersFor, groupOrder };
+module.exports = { create, record, undo, next, narrow, cancelNarrow, partner, cancelPartner, testPacks, testEntries, view, clustersFor, groupOrder };
