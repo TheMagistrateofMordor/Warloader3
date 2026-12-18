@@ -69,7 +69,7 @@ function hex(n) {
 /** Plain-language summary of a dump, plus the modules that are not part of Windows/Wine or the game. */
 function summarize(dump, { gameDir } = {}) {
   if (!dump) return null;
-  const s = { time: dump.timestamp * 1000, kind: 'Unknown', code: null, where: null, outsideModules: false, detail: '', foreignModules: [] };
+  const s = { time: dump.timestamp * 1000, kind: 'Unknown', code: null, where: null, module: null, offset: null, access: null, outsideModules: false, detail: '', foreignModules: [], signature: null };
   // Libraries loaded from the game folder that the game does not ship: put there by native-code mods.
   const { GAME_DLLS } = require('./scanner');
   const gameFolder = (gameDir ? path.basename(gameDir) : 'Total War WARHAMMER III').toLowerCase();
@@ -82,22 +82,95 @@ function summarize(dump, { gameDir } = {}) {
   s.code = hex(e.code);
   s.kind = EXCEPTIONS[e.code] || `Exception ${s.code}`;
   const mod = dump.modules.find((m) => e.address >= m.base && e.address < m.base + BigInt(m.size));
-  if (mod) s.where = `${mod.name}+${hex(e.address - mod.base)}`;
+  if (mod) {
+    s.module = mod.name;
+    s.offset = hex(e.address - mod.base);
+    s.where = `${mod.name}+${s.offset}`;
+  }
   else {
     s.where = hex(e.address);
     s.outsideModules = true;
   }
   if (e.code === 0xc0000005 && e.params.length >= 2) {
     const op = { 0: 'reading', 1: 'writing', 8: 'executing' }[Number(e.params[0])] || 'accessing';
+    s.access = op;
     const target = e.params[1];
     s.detail = `${op} ${target < 0x10000n ? `NULL+${hex(target)}` : hex(target)}`;
     if (op === 'executing' && !mod) s.detail += ' (code outside every loaded module: typically a broken hook from a native-code mod)';
     else if (target < 0x10000n) s.detail += ' (null pointer: typically a mod referencing a database record that does not exist)';
   }
+  s.signature = signatureOf(s);
   return s;
 }
 
 /** All dumps in a crash_report folder, newest first, summarised. */
+// ---------- crash signatures ----------
+// Two dumps are "the same crash" when the same exception happens at the same instruction: same module
+// and offset (offsets inside a module do not move between runs). Code outside every module (a broken
+// hook, jumping into freed memory) lands on a different address each run, so there only the exception
+// and the kind of access count.
+
+function signatureOf(s) {
+  if (!s || !s.code) return null;
+  if (s.outsideModules) return `${s.code}|outside|${s.access || ''}`;
+  return `${s.code}|${String(s.module || '').toLowerCase()}+${s.offset}|${s.access || ''}`;
+}
+
+/** 'same' | 'similar' (same exception in the same module, elsewhere) | 'different' | null (unknown). */
+function compareSignatures(a, b) {
+  if (!a || !b) return null;
+  if (a === b) return 'same';
+  const [ca, wa] = a.split('|');
+  const [cb, wb] = b.split('|');
+  if (ca === cb && wa.split('+')[0] === wb.split('+')[0]) return 'similar';
+  return 'different';
+}
+
+/** Short human label for a signature's crash. */
+function signatureLabel(c) {
+  if (!c) return '';
+  if (c.outsideModules) return `${c.kind}, ${c.access || 'running'} code outside every module`;
+  return `${c.kind}${c.where ? ` at ${c.where}` : ''}${c.access ? ` (${c.access})` : ''}`;
+}
+
+/** Group crash summaries (newest first) by signature: the recurring crash patterns. */
+function groupCrashes(list) {
+  const groups = new Map();
+  for (const c of list) {
+    const key = c.signature || `unreadable:${c.file}`;
+    if (!groups.has(key)) groups.set(key, { signature: c.signature, label: signatureLabel(c), kind: c.kind, detail: c.detail, count: 0, first: c.mtime, last: c.mtime, files: [], foreignModules: new Set(), common: null, moduleCounts: new Map() });
+    const g = groups.get(key);
+    g.count++;
+    g.first = Math.min(g.first, c.mtime);
+    g.last = Math.max(g.last, c.mtime);
+    g.files.push(c.file);
+    for (const m of new Set(c.foreignModules || [])) {
+      g.foreignModules.add(m);
+      g.moduleCounts.set(m, (g.moduleCounts.get(m) || 0) + 1);
+    }
+    // Mod libraries loaded in every crash of this pattern
+    const mine = new Set(c.foreignModules || []);
+    g.common = g.common === null ? mine : new Set([...g.common].filter((m) => mine.has(m)));
+  }
+  return [...groups.values()]
+    .map((g) => ({
+      ...g,
+      foreignModules: [...g.foreignModules],
+      commonModules: [...(g.common || [])],
+      // Mod libraries by how many of the pattern's dumps had them loaded, most first
+      modules: [...g.moduleCounts].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
+      common: undefined,
+      moduleCounts: undefined,
+    }))
+    .sort((a, b) => b.last - a.last);
+}
+
+/** The compact form of a crash kept in bisect history. */
+function compactCrash(c) {
+  if (!c) return null;
+  return { file: c.file, mtime: c.mtime, kind: c.kind, where: c.where, detail: c.detail, outsideModules: c.outsideModules, access: c.access, signature: c.signature, label: signatureLabel(c) };
+}
+
 function listCrashes(appDataDir, { gameDir, limit = 30 } = {}) {
   const dir = appDataDir && path.join(appDataDir, 'crash_report');
   let files = [];
@@ -119,4 +192,4 @@ function listCrashes(appDataDir, { gameDir, limit = 30 } = {}) {
     });
 }
 
-module.exports = { readMinidump, summarize, listCrashes };
+module.exports = { signatureOf, compareSignatures, signatureLabel, groupCrashes, compactCrash, readMinidump, summarize, listCrashes };

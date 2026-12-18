@@ -192,6 +192,9 @@
           <div class="summary" id="crashSummary"></div>
         </div>
         <div id="bisectPanel"></div>
+        <h2 class="section-title">Crash patterns <span class="eyebrow" id="patternCount"></span></h2>
+        <p class="lede">Dumps with the same exception at the same spot in the same module are the same crash. Code running outside every module lands on a new address each time, so those are grouped by the kind of access.</p>
+        <div id="crashPatterns" class="patterns"></div>
         <h2 class="section-title">Crash reports <span class="eyebrow" id="crashCount"></span></h2>
         <p class="lede">Read from the game's <span class="mono">crash_report</span> folder. Native libraries next to Warhammer3.exe that were loaded at the time are listed, as are mods updated in the 48 hours before each crash.</p>
         <div id="crashList" class="crashes"></div>

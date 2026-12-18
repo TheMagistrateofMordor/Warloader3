@@ -204,6 +204,7 @@ function discover(overrides = {}) {
       info.availableTools = Object.keys(tools);
     }
   }
+  if (overrides.appDataDir) info.appDataDir = overrides.appDataDir; // testing: a copy of the game's AppData folder
   return info;
 }
 

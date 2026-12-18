@@ -310,3 +310,50 @@ test('partner search finds two mods that only crash together', () => {
   assert.equal(s.result.kind, 'found');
   assert.equal(s.history.filter((h) => ['alone', 'partner', 'pairConfirm', 'partnerNarrow'].includes(h.kind)).length, 0);
 });
+
+test('crash signatures: same spot is the same crash, outside-module crashes group by access', () => {
+  const { signatureOf, compareSignatures, groupCrashes } = require('../src/core/minidump');
+  const a = { code: '0xc0000005', module: 'Warhammer3.exe', offset: '0x100', access: 'reading', outsideModules: false };
+  const b = { ...a, offset: '0x200' };
+  const o1 = { code: '0xc0000005', outsideModules: true, access: 'executing' };
+  assert.equal(signatureOf(a), '0xc0000005|warhammer3.exe+0x100|reading');
+  assert.equal(compareSignatures(signatureOf(a), signatureOf({ ...a })), 'same');
+  assert.equal(compareSignatures(signatureOf(a), signatureOf(b)), 'similar');
+  assert.equal(compareSignatures(signatureOf(a), signatureOf(o1)), 'different');
+  assert.equal(compareSignatures(signatureOf(o1), signatureOf({ ...o1 })), 'same');
+  assert.equal(compareSignatures(null, signatureOf(a)), null);
+  const list = [
+    { file: '3', mtime: 3, kind: 'Access violation', ...o1, signature: signatureOf(o1), foreignModules: ['x.dll'] },
+    { file: '2', mtime: 2, kind: 'Access violation', ...a, signature: signatureOf(a), foreignModules: [] },
+    { file: '1', mtime: 1, kind: 'Access violation', ...o1, signature: signatureOf(o1), foreignModules: ['x.dll', 'y.dll'] },
+  ];
+  const g = groupCrashes(list);
+  assert.equal(g.length, 2);
+  assert.equal(g[0].count, 2);
+  assert.deepEqual(g[0].modules, [{ name: 'x.dll', count: 2 }, { name: 'y.dll', count: 1 }]);
+  assert.deepEqual(g[0].commonModules, ['x.dll']);
+});
+
+test('bisect compares crash rounds with the hunted crash', () => {
+  const ms = [];
+  const entries = [];
+  for (let i = 0; i < 16; i++) { const p = `m${i}.pack`; ms.push({ key: p, pack: p, dependencies: [] }); entries.push({ pack: p, enabled: true }); }
+  const A = { file: 'a', signature: '0xc0000005|outside|executing', label: 'A' };
+  const B = { file: 'b', signature: '0xc0000005|warhammer3.exe+0x10|reading', label: 'B' };
+  // no target: the first crash dump becomes it
+  let s = bisect.create({ profile: 'p', entries, mods: ms, vanillaCheck: false });
+  s = bisect.record(s, 'crash', { crash: A });
+  assert.equal(s.target.signature, A.signature);
+  assert.ok(s.history[0].adopted);
+  s = bisect.record(s, 'ok', { crash: B });
+  assert.equal(s.history[1].match, 'different');
+  assert.deepEqual(bisect.view(s).differentRounds, [2]);
+  // retargeting compares every round again; undo restores the earlier target
+  const t = bisect.setTarget(s, { signature: B.signature, label: 'B' });
+  assert.deepEqual(t.history.map((h) => h.match), ['different', 'same']);
+  const u = bisect.undo(bisect.undo(s));
+  assert.equal(u.target, null);
+  // a target chosen at the start is kept
+  const c = bisect.create({ profile: 'p', entries, mods: ms, target: { signature: B.signature, label: 'B' } });
+  assert.equal(c.target.auto, false);
+});

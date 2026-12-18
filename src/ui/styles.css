@@ -515,6 +515,24 @@ tr:hover .handle { color: var(--gold); }
 .steps li { display: grid; grid-template-columns: 70px 1fr 110px; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--line-soft); color: var(--paper-dim); }
 .steps .crash { color: var(--err); font-weight: 700; }
 .steps .ok { color: var(--info); font-weight: 700; }
+.steps li .match { display: inline-block; margin-left: 6px; padding: 0 6px; border: 1px solid currentColor; font-size: 10px; letter-spacing: .06em; text-transform: uppercase; }
+.match.same { color: var(--info); }
+.match.similar { color: var(--warn); }
+.match.different { color: var(--err); }
+.target-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 13px; color: var(--paper-dim); }
+.target-line b { color: var(--gold-bright); font-weight: 600; }
+.target-line select { background: var(--ink); color: var(--paper); border: 1px solid var(--line); padding: 4px 8px; font: inherit; font-size: 12px; max-width: 420px; }
+.patterns { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; margin-bottom: 28px; }
+.pattern { border: 1px solid var(--line); background: var(--panel); padding: 16px 18px; display: flex; flex-direction: column; gap: 6px; }
+.pattern.hunted { border-color: var(--gold); }
+.pattern .count { font-size: 28px; font-weight: 700; color: var(--paper); line-height: 1; }
+.pattern .count small { font-size: 12px; font-weight: 500; color: var(--muted); margin-left: 6px; }
+.pattern .lbl { font-weight: 600; color: var(--paper); }
+.pattern .d, .pattern .mods { font-size: 12px; color: var(--paper-dim); }
+.pattern .mods b { color: var(--gold-bright); font-weight: 600; word-break: break-all; }
+.crash-item .tags { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+.tag { font-size: 10px; letter-spacing: .06em; text-transform: uppercase; padding: 1px 6px; border: 1px solid var(--line); color: var(--muted); }
+.tag.gold { color: var(--gold-bright); border-color: var(--gold); }
 .packlist { font: 500 11.5px/1.7 var(--font-mono); color: var(--paper-dim); max-height: 180px; overflow-y: auto; border: 1px solid var(--line-soft); padding: 8px 10px; background: var(--ink-soft); }
 .result { border-left: 2px solid var(--gold); padding: 6px 0 6px 16px; }
 .result.found { border-left-color: var(--err); }
@@ -527,3 +545,4 @@ tr:hover .handle { color: var(--gold); }
 .crash-item .mods b { color: var(--warn); font-weight: 600; }
 .banner { display: flex; align-items: center; gap: 14px; padding: 10px 14px; margin-bottom: 14px; border: 1px solid #e6b45a55; background: #e6b45a12; color: var(--paper); font-size: 12.5px; }
 .banner .btn { margin-left: auto; }
+.banner.warn { display: block; line-height: 1.55; }

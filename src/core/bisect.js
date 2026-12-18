@@ -21,6 +21,7 @@
 // is a group, it is narrowed down like above: culprit + a prefix of the group's dependency order.
 
 const { patchBases } = require('./sort');
+const { compareSignatures } = require('./minidump');
 
 function clustersFor(enabledPacks, mods) {
   const byKey = new Map(mods.filter((m) => m.pack).map((m) => [m.key, m]));
@@ -66,13 +67,16 @@ function split(state) {
   return first;
 }
 
-function create({ profile, entries, mods, vanillaCheck = true, mode = 'startup' }) {
+function create({ target = null, profile, entries, mods, vanillaCheck = true, mode = 'startup' }) {
   const enabled = entries.filter((e) => e.enabled).map((e) => e.pack);
   const clusters = clustersFor(enabled, mods);
   const state = {
     profile,
     mode, // 'startup' | 'campaign' | 'custom': what the user checks each round
     startedAt: Date.now(),
+    // The crash being hunted: { signature, label, auto }. Set at the start, or taken from the first
+    // crash dump of the hunt. Every crash round is compared with it.
+    target: target && target.signature ? { signature: target.signature, label: target.label || '', auto: false } : null,
     clusters,
     suspects: clusters.map((_, i) => i),
     cleared: [],
@@ -141,6 +145,14 @@ function record(state, outcome, info = {}) {
   if (outcome !== 'crash' && outcome !== 'ok') throw new Error('Outcome must be crash or ok');
   const s = { ...state, history: [...state.history] };
   const step = s.step;
+  const crash = info.crash || null;
+  let match = null;
+  let adopted = false;
+  if (crash && crash.signature && outcome === 'crash' && !s.target) {
+    s.target = { signature: crash.signature, label: crash.label || crash.kind || '', auto: true, round: s.history.length + 1 };
+    adopted = true;
+  }
+  if (crash && crash.signature && s.target) match = compareSignatures(s.target.signature, crash.signature);
   s.history.push({
     kind: step.kind,
     tested: testPacks(s).length,
@@ -153,7 +165,10 @@ function record(state, outcome, info = {}) {
     phaseBefore: s.phase,
     outcome,
     at: Date.now(),
-    crash: info.crash || null,
+    crash,
+    match,
+    adopted,
+    targetBefore: state.target || null,
     durationMs: info.durationMs || null,
   });
   if (step.kind === 'vanilla') {
@@ -194,6 +209,7 @@ function undo(state) {
     && (state.phase === 'narrow' || (state.phase === 'done' && state.result && state.result.kind === 'member'))) return cancelNarrow(state);
   if (!last) return state;
   const s = { ...state, history: state.history.slice(0, -1), suspects: last.suspectsBefore, cleared: last.clearedBefore, phase: last.phaseBefore, result: null };
+  if ('targetBefore' in last) s.target = last.targetBefore;
   if (last.kind === 'narrow') s.narrow = { ...state.narrow, ...last.narrowBefore };
   else if (PARTNER_KINDS.has(last.kind)) s.partner = { ...state.partner, ...last.partnerBefore };
   else s.narrow = null;
@@ -397,6 +413,13 @@ function recordPartner(s, step, outcome) {
 }
 
 /** Packs enabled in the current test. */
+/** Set or clear the crash being hunted; earlier rounds are compared again. */
+function setTarget(state, target) {
+  const t = target && target.signature ? { signature: target.signature, label: target.label || '', auto: false } : null;
+  const history = state.history.map((h) => ({ ...h, match: h.crash && h.crash.signature && t ? compareSignatures(t.signature, h.crash.signature) : null, adopted: false }));
+  return { ...state, target: t, history };
+}
+
 function testPacks(state) {
   if (!state.step) return [];
   const seen = new Set();
@@ -454,6 +477,7 @@ function view(state) {
     culpritPacks,
     disablePacks,
     disableChoices,
+    differentRounds: state.history.map((h, i) => (h.match === 'different' ? i + 1 : 0)).filter(Boolean),
     canPartner: !!(r && (r.kind === 'found' || r.kind === 'member') && !r.aloneConfirmed),
     partnerCandidates: pt && state.phase === 'partner' ? pt.candidates.map((i) => pt.units[i].main).flat().length : 0,
     canNarrow: !!(r && r.kind === 'found' && r.cluster != null && state.clusters[r.cluster].packs.length > 1),
@@ -461,4 +485,4 @@ function view(state) {
   };
 }
 
-module.exports = { create, record, undo, next, narrow, cancelNarrow, partner, cancelPartner, testPacks, testEntries, view, clustersFor, groupOrder };
+module.exports = { setTarget, create, record, undo, next, narrow, cancelNarrow, partner, cancelPartner, testPacks, testEntries, view, clustersFor, groupOrder };

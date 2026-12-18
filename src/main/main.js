@@ -13,7 +13,7 @@ const { WorkshopCache, CATEGORIES } = require('../core/workshop');
 const steam = require('../core/steam');
 const launcher = require('../core/launcher');
 const bisect = require('../core/bisect');
-const { listCrashes } = require('../core/minidump');
+const { listCrashes, groupCrashes, compactCrash, compareSignatures } = require('../core/minidump');
 
 app.setName('Warloader3');
 const CONFIG_DIR = process.env.WARLOADER_CONFIG_DIR || path.join(app.getPath('appData'), 'warloader3');
@@ -31,6 +31,7 @@ function overrides() {
     gameDir: s.gameDir || undefined,
     steamRoot: s.steamRoot || undefined,
     usedModsPath: process.env.WARLOADER_USED_MODS || undefined,
+    appDataDir: process.env.WARLOADER_APPDATA || undefined,
   };
 }
 
@@ -396,6 +397,7 @@ function registerIpc() {
     return startGame(entries, { profile: name });
   });
   h('crashes:list', () => listCrashes(scanResult && scanResult.install.appDataDir, { gameDir: scanResult && scanResult.install.gameDir }));
+  h('crashes:patterns', () => groupCrashes(listCrashes(scanResult && scanResult.install.appDataDir, { gameDir: scanResult && scanResult.install.gameDir, limit: 200 })));
 
   // ----- crash bisect -----
   const bview = () => bisect.view(store.state.bisect || null);
@@ -403,7 +405,12 @@ function registerIpc() {
   h('bisect:start', (name, entries, opts = {}) => {
     if (store.state.bisect && store.state.bisect.phase !== 'done') throw new Error('A crash bisect is already running. Finish or stop it first.');
     store.upsertProfile(name, entries);
-    store.setBisect(bisect.create({ profile: name, entries: normalizeEntries(entries), mods: scanResult.mods, vanillaCheck: opts.vanillaCheck !== false, mode: opts.mode || 'startup' }));
+    let target = null;
+    if (opts.target) {
+      const g = groupCrashes(listCrashes(scanResult.install.appDataDir, { gameDir: scanResult.install.gameDir, limit: 200 })).find((x) => x.signature === opts.target);
+      target = { signature: opts.target, label: g ? g.label : opts.target };
+    }
+    store.setBisect(bisect.create({ target, profile: name, entries: normalizeEntries(entries), mods: scanResult.mods, vanillaCheck: opts.vanillaCheck !== false, mode: opts.mode || 'startup' }));
     return bview();
   });
   const bisectEntries = () => {
@@ -415,13 +422,50 @@ function registerIpc() {
   };
   h('bisect:launch', async () => {
     const r = await startGame(bisectEntries(), { bisect: true });
-    store.state.bisect.step.launchedAt = Date.now();
+    // Keep the first start of this round: every dump since then belongs to it.
+    store.state.bisect.step.launchedAt = store.state.bisect.step.launchedAt || Date.now();
     store.save();
     return { ...r, bisect: bview() };
   });
-  h('bisect:write', () => ({ written: doWrite(bisectEntries()), bisect: bview() }));
-  h('bisect:record', (outcome, info) => {
-    store.setBisect(bisect.record(store.state.bisect, outcome, info || {}));
+  h('bisect:write', () => {
+    const written = doWrite(bisectEntries());
+    store.state.bisect.step.launchedAt = store.state.bisect.step.launchedAt || Date.now();
+    store.save();
+    return { written, bisect: bview() };
+  });
+  // The newest crash dump written since this round's game was started (or its used_mods.txt written),
+  // compared with the crash being hunted.
+  const pendingCrash = () => {
+    const b = store.state.bisect;
+    if (!b || !b.step || !b.step.launchedAt || !scanResult) return null;
+    const used = new Set(b.history.map((h) => h.crash && h.crash.file).filter(Boolean));
+    const c = listCrashes(scanResult.install.appDataDir, { gameDir: scanResult.install.gameDir, limit: 5 })
+      .find((x) => x.mtime >= b.step.launchedAt - 2000 && !used.has(x.file));
+    if (!c) return null;
+    const crash = compactCrash(c);
+    return { crash, match: b.target ? compareSignatures(b.target.signature, crash.signature) : null, target: b.target };
+  };
+  h('bisect:pendingCrash', () => pendingCrash());
+  h('bisect:record', (outcome, info = {}) => {
+    const i = { ...(info || {}) };
+    if (i.crash) i.crash = i.crash.label ? i.crash : compactCrash(i.crash);
+    else if (outcome === 'crash' || i.attachCrash) {
+      const p = pendingCrash();
+      if (p) i.crash = p.crash;
+    }
+    store.setBisect(bisect.record(store.state.bisect, outcome, i));
+    return bview();
+  });
+  h('bisect:setTarget', (signature) => {
+    const b = store.state.bisect;
+    if (!b) throw new Error('No crash bisect');
+    let target = null;
+    if (signature) {
+      const fromHistory = b.history.map((h) => h.crash).find((c) => c && c.signature === signature);
+      const g = groupCrashes(listCrashes(scanResult.install.appDataDir, { gameDir: scanResult.install.gameDir, limit: 200 })).find((x) => x.signature === signature);
+      target = { signature, label: (fromHistory && fromHistory.label) || (g && g.label) || signature };
+    }
+    store.setBisect(bisect.setTarget(b, target));
     return bview();
   });
   h('bisect:undo', () => {

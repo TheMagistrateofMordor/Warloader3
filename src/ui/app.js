@@ -898,9 +898,50 @@ const MODE_HINT = {
   campaign: 'Start the game, load your campaign (or start a new one) and play until the point where it used to crash.',
 };
 
+const MATCH_TITLE = {
+  same: 'Same crash as the one being hunted',
+  similar: 'Same exception in the same module, at another spot: probably related',
+  different: 'A different crash than the one being hunted',
+};
+
+/** The "hunting" line with a selector to change the crash being hunted. */
+function targetLine(b) {
+  const opts = new Map();
+  for (const p of S.patterns || []) if (p.signature) opts.set(p.signature, `${p.label} · ${p.count}×`);
+  for (const h of b.history) if (h.crash && h.crash.signature && !opts.has(h.crash.signature)) opts.set(h.crash.signature, h.crash.label);
+  if (b.target && !opts.has(b.target.signature)) opts.set(b.target.signature, b.target.label);
+  const sel = `<select id="bTargetSel" title="Crash rounds are compared with this crash">
+    <option value="">the first crash with a dump in this hunt</option>
+    ${[...opts].map(([sig, label]) => `<option value="${esc(sig)}" ${b.target && b.target.signature === sig ? 'selected' : ''}>${esc(label)}</option>`).join('')}
+  </select>`;
+  return `<div class="target-line"><span>Hunting:</span>${b.target ? `<b>${esc(b.target.label)}</b>${b.target.auto ? `<span class="muted">(from round ${b.target.round})</span>` : ''}` : '<span>any crash; the first crash dump sets the target</span>'}<span class="muted">· change:</span>${sel}</div>`;
+}
+function wireTarget() {
+  const sel = $('#bTargetSel');
+  if (!sel) return;
+  sel.onchange = async () => {
+    try {
+      S.state.bisect = await api(wl.bisectSetTarget, sel.value || null);
+      renderBisect();
+      toast(sel.value ? 'Earlier crash rounds were compared with the new target again.' : 'Crash rounds are no longer compared.');
+    } catch (e) { fail(e); }
+  };
+}
+
+/** Text that compares a round's crash with the hunted one. */
+function matchText(p) {
+  if (!p || !p.crash) return '';
+  if (!p.target) return '<p>This is the first crash dump of the hunt: it becomes the crash being hunted.</p>';
+  if (p.match === 'same') return `<p><span class="match same">same crash</span> as the one you are hunting.</p>`;
+  if (p.match === 'similar') return `<p><span class="match similar">similar</span>: the same exception in the same module (<b>${esc(p.target.label)}</b>), at another spot. Probably the same problem.</p>`;
+  return `<p><span class="match different">different crash</span>. You are hunting <b>${esc(p.target.label)}</b>; this round crashed with <b>${esc(p.crash.label)}</b>. That is probably <b>another problem</b> caused by a mod in this test. Counting it as a crash can lead the hunt to the wrong mod.</p>`;
+}
+
 async function loadCrashes(force = false) {
   if (S.crashes && !force) return;
-  try { S.crashes = await api(wl.listCrashes); } catch (e) { S.crashes = []; fail(e); }
+  try {
+    [S.crashes, S.patterns] = await Promise.all([api(wl.listCrashes), api(wl.crashPatterns)]);
+  } catch (e) { S.crashes = []; S.patterns = []; fail(e); }
 }
 
 function recentlyUpdatedBefore(ms) {
@@ -919,9 +960,44 @@ async function renderCrash() {
     <div class="stat"><span class="eyebrow">Dumps</span><b>${list.length}</b></div>
     <div class="stat"><span class="eyebrow">Last 7 days</span><b style="color:${week ? 'var(--err)' : 'inherit'}">${week}</b></div>`;
   $('#crashCount').textContent = list.length ? `${list.length}` : '';
+  const pats = S.patterns || [];
+  const b = S.state.bisect;
+  const hunted = b && b.target ? b.target.signature : null;
+  const patIndex = new Map(pats.map((p, i) => [p.signature, i]));
+  const letter = (i) => String.fromCharCode(65 + (i % 26));
+  const roundOf = new Map((b ? b.history : []).map((h, i) => [h.crash && h.crash.file, i + 1]).filter(([f]) => f));
+  $('#patternCount').textContent = pats.length ? `${pats.length}` : '';
+  $('#crashPatterns').innerHTML = pats.length
+    ? pats.map((p, i) => `<div class="pattern ${p.signature && p.signature === hunted ? 'hunted' : ''}">
+        <div class="count">${p.count}×<small>pattern ${letter(i)} · ${p.count > 1 ? `${esc(fmtAgo(p.first))} – ${esc(fmtAgo(p.last))}` : esc(fmtAgo(p.last))}</small></div>
+        <div class="lbl">${esc(p.label)}</div>
+        ${p.detail ? `<div class="d">${esc(p.detail)}</div>` : ''}
+        ${p.modules.length ? `<div class="mods">Mod libraries loaded: ${p.modules.map((m) => `<b title="${esc(m.name)}">${esc(m.name.length > 34 ? `${m.name.slice(0, 22)}…${m.name.slice(-6)}` : m.name)}</b>${p.count > 1 ? ` <span class="muted">${m.count === p.count ? `in all ${p.count}` : `${m.count} of ${p.count}`}</span>` : ''}`).join(', ')}</div>` : ''}
+        ${p.signature ? `<div class="row" style="margin-top:6px">${p.signature === hunted ? '<span class="tag gold">being hunted</span>' : `<button class="btn ghost sm" data-hunt="${esc(p.signature)}">${b && b.phase !== 'done' ? 'Hunt this crash' : 'Start a bisect for this crash'}</button>`}</div>` : ''}
+      </div>`).join('')
+    : '';
+  $('#crashPatterns').querySelectorAll('[data-hunt]').forEach((btn) => {
+    btn.onclick = async () => {
+      const sig = btn.dataset.hunt;
+      if (b && b.phase !== 'done') {
+        try { S.state.bisect = await api(wl.bisectSetTarget, sig); } catch (e) { return fail(e); }
+        toast('Crash rounds are now compared with this crash.');
+      } else {
+        S.huntSignature = sig;
+        if (b) toast('Finish the current bisect result first, then start a new bisect: this crash is preselected.');
+      }
+      renderCrash();
+      $('#bisectPanel').scrollIntoView({ behavior: 'smooth' });
+    };
+  });
   $('#crashList').innerHTML = list.length
     ? list.map((c) => {
       const upd = recentlyUpdatedBefore(c.mtime);
+      const pi = patIndex.get(c.signature);
+      const tags = [
+        pi != null && pats[pi].count > 1 ? `<span class="tag ${c.signature === hunted ? 'gold' : ''}">pattern ${letter(pi)} · ${pats[pi].count}×</span>` : '',
+        roundOf.has(c.file) ? `<span class="tag gold">bisect round ${roundOf.get(c.file)}</span>` : '',
+      ].join('');
       return `<div class="crash-item">
         <div class="when">${esc(fmtTime(c.mtime))}<br><span class="muted">${esc(fmtAgo(c.mtime))}</span></div>
         <div>
@@ -929,6 +1005,7 @@ async function renderCrash() {
           ${c.detail ? `<div class="d">${esc(c.detail)}</div>` : ''}
           ${c.foreignModules && c.foreignModules.length ? `<div class="mods">Mod libraries loaded: <b>${c.foreignModules.map(esc).join(', ')}</b></div>` : ''}
           ${upd.length ? `<div class="mods">Updated in the 48 h before: <b>${upd.slice(0, 8).map(esc).join(', ')}${upd.length > 8 ? ` +${upd.length - 8}` : ''}</b></div>` : ''}
+          ${tags ? `<div class="tags">${tags}</div>` : ''}
         </div>
       </div>`;
     }).join('')
@@ -962,6 +1039,7 @@ function renderBisect() {
         <label class="check"><input type="radio" name="bmode" value="campaign"> Crash while loading or playing the campaign</label>
       </div>
       <label class="check"><input type="checkbox" id="bVanilla" checked> First check that the game works without any mods (one extra launch)</label>
+      ${startTargetPicker()}
       <div class="row"><button class="btn primary" id="bStart">Start crash bisect <span class="arrow">↗</span></button></div>
     </div>`;
     $('#bStart').onclick = startBisect;
@@ -969,7 +1047,7 @@ function renderBisect() {
   }
 
   const history = b.history.length
-    ? `<ul class="steps">${b.history.map((h, i) => `<li><span>Round ${i + 1}</span><span>${h.kind === 'vanilla' ? 'No mods' : h.kind === 'verify' ? `Everything except the suspect (${h.tested} mods)` : h.kind === 'narrow' ? `Inside the group: ${h.tested} mods enabled` : h.kind === 'alone' ? `Only the suspect (${h.tested} mod${h.tested === 1 ? '' : 's'})` : h.kind === 'partner' ? `Suspect + possible partners (${h.tested} mods)` : h.kind === 'pairConfirm' ? `Only the pair (${h.tested} mods)` : h.kind === 'partnerNarrow' ? `Suspect + part of the partner's group (${h.tested} mods)` : `${h.tested} mods enabled`}${h.crash ? ` <span class="muted">· ${esc(h.crash.kind)}${h.crash.where ? ' at ' + esc(h.crash.where) : ''}</span>` : ''}</span><span class="${h.outcome}">${h.outcome === 'crash' ? 'Crashed' : 'Worked'}</span></li>`).join('')}</ul>`
+    ? `<ul class="steps">${b.history.map((h, i) => `<li><span>Round ${i + 1}</span><span>${h.kind === 'vanilla' ? 'No mods' : h.kind === 'verify' ? `Everything except the suspect (${h.tested} mods)` : h.kind === 'narrow' ? `Inside the group: ${h.tested} mods enabled` : h.kind === 'alone' ? `Only the suspect (${h.tested} mod${h.tested === 1 ? '' : 's'})` : h.kind === 'partner' ? `Suspect + possible partners (${h.tested} mods)` : h.kind === 'pairConfirm' ? `Only the pair (${h.tested} mods)` : h.kind === 'partnerNarrow' ? `Suspect + part of the partner's group (${h.tested} mods)` : `${h.tested} mods enabled`}${h.crash ? ` <span class="muted">· ${esc(h.crash.label || h.crash.kind)}</span>${h.match ? ` <span class="match ${h.match}" title="${MATCH_TITLE[h.match]}">${h.adopted ? 'target' : h.match === 'different' ? 'other crash' : h.match}</span>` : ''}` : ''}</span><span class="${h.outcome}">${h.outcome === 'crash' ? 'Crashed' : 'Worked'}</span></li>`).join('')}</ul>`
     : '';
 
   if (b.phase === 'done') {
@@ -1015,6 +1093,8 @@ function renderBisect() {
         <p>${esc(r.reason || '')}</p>
       </div>
       ${body}
+      ${b.differentRounds && b.differentRounds.length ? `<div class="banner warn"><b>Round${b.differentRounds.length > 1 ? 's' : ''} ${b.differentRounds.join(', ')} crashed differently</b> from the crash being hunted (${esc(b.target ? b.target.label : '')}) and ${b.differentRounds.length > 1 ? 'were' : 'was'} counted as ${b.differentRounds.map((i) => b.history[i - 1].outcome === 'crash' ? 'crash' : 'worked').join(', ')}. If the result looks wrong, undo to that round, or change the target below and check the comparison again.</div>` : ''}
+      ${b.target ? targetLine(b) : ''}
       <div class="row">
         ${b.canNarrow ? `<button class="btn primary" id="bNarrow">Narrow down within this group <span class="arrow">↗</span></button>` : ''}
         ${b.canPartner && !b.canNarrow ? '<button class="btn primary" id="bPartner">Test it alone <span class="arrow">↗</span></button>' : ''}
@@ -1038,6 +1118,7 @@ function renderBisect() {
         toast(`Disabled ${off.length} mod${off.length > 1 ? 's' : ''} in <b>${esc(b.profile)}</b>.`);
       } catch (e) { fail(e); }
     };
+    wireTarget();
     panel.querySelectorAll('[data-disable]').forEach((btn) => {
       btn.onclick = async () => {
         const packs = b.disableChoices[btn.dataset.disable];
@@ -1089,6 +1170,7 @@ function renderBisect() {
     <p class="eyebrow">Crash bisect · round ${round} · about ${b.stepsLeft} launch${b.stepsLeft === 1 ? '' : 'es'} to go</p>
     <h2>${b.suspectCount} <span class="serif">suspects</span> left.</h2>
     ${bisectMeter(b)}
+    ${targetLine(b)}
     <p>${what} ${esc(MODE_HINT[b.mode] || '')}</p>
     <details><summary class="muted" style="cursor:pointer">Mods in this test (${b.testPacks.length})</summary><div class="packlist">${b.testPacks.map(esc).join('<br>') || '<span class="muted">none</span>'}</div></details>
     <div class="row">
@@ -1108,6 +1190,7 @@ function renderBisect() {
 }
 
 function wireRunning(b, round) {
+  wireTarget();
   $('#bLaunch').onclick = bisectLaunch;
   $('#bWrite').onclick = async () => {
     try {
@@ -1159,6 +1242,7 @@ function renderPartner(b, panel, history) {
   panel.innerHTML = `<div class="bisect">
     <p class="eyebrow">Partner search · round ${round} · about ${b.stepsLeft} launch${b.stepsLeft === 1 ? '' : 'es'} to go</p>
     <h2>${h2}</h2>
+    ${targetLine(b)}
     <div class="meter"><div class="cleared" style="width:${((units - left) / Math.max(1, units)) * 100}%"></div><div class="suspect" style="left:${((units - left) / Math.max(1, units)) * 100}%;width:${(left / Math.max(1, units)) * 100}%"></div></div>
     <p>${what} ${esc(MODE_HINT[b.mode] || '')}</p>
     <div><p class="eyebrow">The suspect</p><div class="packlist">${p.culprit.main.map(esc).join('<br>')}</div></div>
@@ -1193,6 +1277,7 @@ function renderNarrow(b, panel, history) {
   panel.innerHTML = `<div class="bisect">
     <p class="eyebrow">Narrowing down · round ${round} · about ${b.stepsLeft} launch${b.stepsLeft === 1 ? '' : 'es'} to go</p>
     <h2>${n.hi - n.lo} of ${total} <span class="serif">group mods</span> left.</h2>
+    ${targetLine(b)}
     <div class="meter" title="${n.lo} work · ${n.hi - n.lo} suspects"><div class="cleared" style="width:${(n.lo / total) * 100}%"></div><div class="suspect" style="left:${(n.lo / total) * 100}%;width:${((n.hi - n.lo) / total) * 100}%"></div></div>
     <p>This round enables the ${b.clearedCount} cleared mods plus the <b>first ${step.mid} of the ${total}</b> mods in the group, in dependency order: a mod is only enabled together with everything it needs. ${esc(MODE_HINT[b.mode] || '')}</p>
     <div><p class="eyebrow">The group, in dependency order</p>
@@ -1214,11 +1299,23 @@ function renderNarrow(b, panel, history) {
   wireRunning(b, round);
 }
 
+function startTargetPicker() {
+  const pats = (S.patterns || []).filter((p) => p.signature);
+  if (!pats.length) return '';
+  const recent = Date.now() - pats[0].last < 7 * 86400000;
+  const pre = S.huntSignature || (recent ? pats[0].signature : '');
+  return `<div class="target-line"><span>Crash to hunt:</span><select id="bTargetStart">
+    <option value="">the first crash with a dump in this hunt</option>
+    ${pats.map((p) => `<option value="${esc(p.signature)}" ${p.signature === pre ? 'selected' : ''}>${esc(p.label)} · ${p.count}× · last ${esc(fmtAgo(p.last))}</option>`).join('')}
+  </select><span class="muted">Each crash round is compared with it; a different crash is pointed out before it counts.</span></div>`;
+}
+
 async function startBisect() {
   try {
     const name = S.state.active.name;
     const mode = ($('input[name="bmode"]:checked') || {}).value || 'startup';
-    S.state.bisect = await api(wl.bisectStart, name, S.entries, { vanillaCheck: $('#bVanilla').checked, mode });
+    const target = ($('#bTargetStart') || {}).value || null;
+    S.state.bisect = await api(wl.bisectStart, name, S.entries, { vanillaCheck: $('#bVanilla').checked, mode, target });
     markSaved();
     renderBisect();
     toast(`Crash bisect started with ${S.state.bisect.totalCount} mods in ${S.state.bisect.clusters.length} groups.`);
@@ -1236,13 +1333,38 @@ async function bisectLaunch() {
   } catch (e) { fail(e); }
 }
 
-async function bisectRecord(outcome, info) {
+let verdictBusy = false;
+async function bisectRecord(outcome, info, { checked = false } = {}) {
+  if (verdictBusy) return;
+  verdictBusy = true;
   try {
+    if (!checked && !(info && info.crash)) {
+      const p = await api(wl.bisectPendingCrash);
+      if (p && outcome === 'crash' && p.match === 'different') {
+        const r = await dialog({
+          title: 'A different <span class="serif">crash.</span>',
+          body: matchText(p),
+          buttons: [{ label: 'Cancel', value: null }, { label: 'Count as worked', kind: 'outline', value: 'ok' }, { label: 'Count as crash anyway', kind: 'danger', value: 'crash' }],
+        });
+        if (!r) return;
+        outcome = r;
+        info = { ...(info || {}), crash: p.crash };
+      } else if (p && outcome === 'ok' && p.match !== 'different') {
+        const r = await dialog({
+          title: 'There is a crash <span class="serif">dump.</span>',
+          body: `<p>The game wrote a crash dump during this round: <b>${esc(p.crash.label)}</b>.</p>${matchText(p)}`,
+          buttons: [{ label: 'Cancel', value: null }, { label: 'It worked anyway', kind: 'outline', value: 'ok' }, { label: 'It crashed', kind: 'danger', value: 'crash' }],
+        });
+        if (!r) return;
+        outcome = r;
+        info = { ...(info || {}), crash: p.crash };
+      } else if (p) info = { ...(info || {}), crash: p.crash };
+    }
     S.state.bisect = await api(wl.bisectRecord, outcome, info || null);
     renderBisect();
     const b = S.state.bisect;
     if (b.phase === 'done') toast('Crash bisect finished. See the result.');
-  } catch (e) { fail(e); }
+  } catch (e) { fail(e); } finally { verdictBusy = false; }
 }
 
 async function bisectUndo() {
@@ -1273,13 +1395,21 @@ async function onGameExited(ev) {
       : `The game exited after ${dur} without a crash dump${ev.noCleanExit ? ', but it did not shut down cleanly' : ''}.`;
   if (S.view === 'crash') renderCrash();
   const b = S.state.bisect;
-  if (ev.bisect && b && b.phase !== 'done') {
+  if (ev.bisect && b && b.phase !== 'done' && !verdictBusy) {
+    let p = null;
+    try { p = await api(wl.bisectPendingCrash); } catch { /* ignore */ }
+    const different = p && p.match === 'different';
+    verdictBusy = true;
     const r = await dialog({
       title: `Round ${b.history.length + 1}: <span class="serif">verdict?</span>`,
-      body: `<p>${desc}</p><p class="muted">${crash || ev.noCleanExit ? 'That looks like a crash.' : 'If you closed the game yourself after checking, it worked.'}</p>`,
-      buttons: [{ label: 'Decide later', value: null }, { label: 'It worked', kind: 'outline', value: 'ok' }, { label: 'It crashed', kind: 'danger', value: 'crash' }],
+      body: `<p>${desc}</p>${matchText(p)}${different ? '' : `<p class="muted">${crash || ev.noCleanExit ? 'That looks like a crash.' : 'If you closed the game yourself after checking, it worked.'}</p>`}`,
+      buttons: different
+        ? [{ label: 'Decide later', value: null }, { label: 'Count as worked', kind: 'outline', value: 'ok' }, { label: 'Count as crash anyway', kind: 'danger', value: 'crash' }]
+        : [{ label: 'Decide later', value: null }, { label: 'It worked', kind: 'outline', value: 'ok' }, { label: 'It crashed', kind: 'danger', value: 'crash' }],
     });
-    if (r) await bisectRecord(r, { crash, durationMs: ev.durationMs });
+    verdictBusy = false;
+    if (r) await bisectRecord(r, { crash: p ? p.crash : null, durationMs: ev.durationMs }, { checked: true });
+    else toast('No verdict yet: answer with <b>It crashed</b> or <b>It worked</b> in Crash hunt.');
     showView('crash');
     return;
   }
