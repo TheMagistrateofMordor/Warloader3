@@ -11,7 +11,13 @@
     "type": "git",
     "url": "https://github.com/TheMagistrateofMordor/Warloader3.git"
   },
-  "keywords": ["total-war", "warhammer-3", "mod-manager", "proton", "linux"],
+  "keywords": [
+    "total-war",
+    "warhammer-3",
+    "mod-manager",
+    "proton",
+    "linux"
+  ],
   "scripts": {
     "start": "electron .",
     "scan": "node scripts/scan.js",
@@ -26,8 +32,28 @@
   "build": {
     "appId": "io.github.themagistrateofmordor.warloader3",
     "productName": "Warloader3",
-    "files": ["src/**/*", "assets/**/*", "package.json", "LICENSE"],
-    "linux": { "category": "Game", "icon": "assets/icon.png", "target": ["AppImage", "tar.gz"] },
-    "win": { "icon": "assets/icon.png", "target": ["nsis", "portable"] }
-  }
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json",
+      "LICENSE"
+    ],
+    "linux": {
+      "category": "Game",
+      "icon": "assets/icon.png",
+      "target": [
+        "AppImage",
+        "tar.gz"
+      ],
+      "syncDesktopName": true
+    },
+    "win": {
+      "icon": "assets/icon.png",
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    }
+  },
+  "desktopName": "warloader3.desktop"
 }
