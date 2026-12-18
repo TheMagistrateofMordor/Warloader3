@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Warloader3
+GenericName=Mod manager for Total War: WARHAMMER III
+Comment=Profiles, load order and compatibility checks for Warhammer III mods
+Exec=warloader3 %U
+Icon=warloader3
+Terminal=false
+Categories=Game;Utility;
+Keywords=total war;warhammer;mods;mod manager;proton;
+StartupWMClass=Warloader3

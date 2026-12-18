@@ -1,0 +1,6 @@
+node_modules/
+dist/
+*.log
+packaging/aur/src/
+packaging/aur/pkg/
+packaging/aur/*.tar.*

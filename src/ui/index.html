@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' file: https://images.steamusercontent.com https://steamuserimages-a.akamaihd.net data:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'">
+  <title>Warloader3</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="brand">
+      <svg class="emblem" viewBox="0 0 64 64" aria-hidden="true">
+        <circle cx="32" cy="32" r="30" fill="none" stroke="currentColor" stroke-width="1.4"/>
+        <circle cx="32" cy="32" r="24.5" fill="none" stroke="currentColor" stroke-width="0.8" opacity=".55"/>
+        <path d="M17 21 L23.5 44 L32 28 L40.5 44 L47 21" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="miter" stroke-linecap="square"/>
+        <path d="M27 49 h10 M29 52.5 h6" stroke="currentColor" stroke-width="1.6"/>
+        <path d="M32 6 v5 M32 53 v5 M6 32 h5 M53 32 h5" stroke="currentColor" stroke-width="1.2" opacity=".7"/>
+      </svg>
+      <div class="wordmark">
+        <span class="wm-main">WARLOADER<em>3</em></span>
+        <span class="wm-sub">TOTAL WAR · WARHAMMER III</span>
+      </div>
+    </div>
+
+    <div class="profilebar">
+      <label class="eyebrow" for="profileSelect">Profile</label>
+      <div class="profile-row">
+        <select id="profileSelect" aria-label="Active profile"></select>
+        <button class="btn ghost icon" id="profileMenuBtn" aria-haspopup="true" aria-expanded="false" title="Profile actions">⋯</button>
+        <div class="menu" id="profileMenu" role="menu" hidden>
+          <button role="menuitem" data-act="new">New empty profile</button>
+          <button role="menuitem" data-act="copy">Duplicate profile</button>
+          <button role="menuitem" data-act="usedmods">New from current used_mods.txt</button>
+          <button role="menuitem" data-act="rename">Rename…</button>
+          <hr>
+          <button role="menuitem" data-act="export">Export…</button>
+          <button role="menuitem" data-act="import">Import profile / used_mods.txt…</button>
+          <hr>
+          <button role="menuitem" data-act="delete" class="danger">Delete profile</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="top-status" id="topStatus"></div>
+
+    <div class="top-actions">
+      <button class="btn outline" id="saveBtn" disabled>Save profile</button>
+      <button class="btn primary" id="launchBtn"><span>Launch Warhammer III</span><span class="arrow">↗</span></button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <nav class="sidebar" aria-label="Sections">
+      <ul class="sections">
+        <li><button class="nav active" data-view="mods"><span class="num">01</span> Load order <span class="badge" id="navModsCount"></span></button></li>
+        <li><button class="nav" data-view="issues"><span class="num">02</span> Issues <span class="badge" id="navIssuesCount"></span></button></li>
+        <li><button class="nav" data-view="conflicts"><span class="num">03</span> Conflicts <span class="badge" id="navConflictsCount"></span></button></li>
+        <li><button class="nav" data-view="settings"><span class="num">04</span> Settings</button></li>
+      </ul>
+
+      <div class="filters" id="filters">
+        <p class="eyebrow">Search</p>
+        <input type="search" id="search" placeholder="Name, pack or workshop id" autocomplete="off">
+
+        <p class="eyebrow">Show</p>
+        <div class="chips" id="statusFilters">
+          <button class="chip active" data-status="all">All</button>
+          <button class="chip" data-status="enabled">Enabled</button>
+          <button class="chip" data-status="disabled">Disabled</button>
+          <button class="chip" data-status="problems">Problems</button>
+          <button class="chip" data-status="new">New</button>
+          <button class="chip" data-status="recent">Updated &lt; 7 days</button>
+        </div>
+
+        <p class="eyebrow">Workshop category</p>
+        <div class="chips" id="categoryFilters"></div>
+      </div>
+
+      <div class="sidebar-foot" id="sidebarFoot"></div>
+    </nav>
+
+    <main id="main" tabindex="-1">
+      <!-- 01 · Load order -->
+      <section class="view" id="view-mods">
+        <div class="view-head">
+          <div>
+            <p class="eyebrow">01 · Load order</p>
+            <h1>Your <span class="serif">army</span> of mods.</h1>
+          </div>
+          <div class="summary" id="modsSummary"></div>
+        </div>
+        <div class="toolbar">
+          <div class="group">
+            <button class="btn outline sm" id="sortSmartBtn" title="Alphabetical, with every dependency directly above the mod that needs it">Auto-sort</button>
+            <button class="btn ghost sm" id="sortAlphaBtn" title="Plain alphabetical order, like CA's launcher">A–Z</button>
+            <button class="btn ghost sm" id="undoBtn" title="Undo last change (Ctrl+Z)" disabled>Undo</button>
+          </div>
+          <div class="group">
+            <button class="btn ghost sm" id="enableShownBtn">Enable shown</button>
+            <button class="btn ghost sm" id="disableShownBtn">Disable shown</button>
+          </div>
+          <div class="group right">
+            <label class="sortby">View
+              <select id="viewSort">
+                <option value="order">Load order (drag to reorder)</option>
+                <option value="name">Name</option>
+                <option value="category">Category</option>
+                <option value="size">Size</option>
+                <option value="updated">Last updated</option>
+                <option value="status">Problems first</option>
+              </select>
+            </label>
+            <button class="btn ghost sm" id="markGoodBtn" title="Remember this set as working; later updates get flagged">Mark as working</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="mods" id="modsTable">
+            <thead>
+              <tr>
+                <th class="c-drag" aria-label="Drag"></th>
+                <th class="c-num">#</th>
+                <th class="c-on" aria-label="Enabled"></th>
+                <th class="c-thumb" aria-label="Preview"></th>
+                <th class="c-name">Mod</th>
+                <th class="c-ws">Workshop ID</th>
+                <th class="c-cat">Category</th>
+                <th class="c-size">Size</th>
+                <th class="c-date">Updated</th>
+                <th class="c-stat">Status</th>
+              </tr>
+            </thead>
+            <tbody id="modsBody"></tbody>
+          </table>
+          <div class="empty" id="modsEmpty" hidden></div>
+        </div>
+      </section>
+
+      <!-- 02 · Issues -->
+      <section class="view" id="view-issues" hidden>
+        <div class="view-head">
+          <div>
+            <p class="eyebrow">02 · Compatibility</p>
+            <h1>What could <span class="serif">break.</span></h1>
+          </div>
+          <div class="summary" id="issuesSummary"></div>
+        </div>
+        <div class="toolbar">
+          <div class="chips" id="issueFilters">
+            <button class="chip active" data-sev="all">All</button>
+            <button class="chip" data-sev="error">Errors</button>
+            <button class="chip" data-sev="warn">Warnings</button>
+            <button class="chip" data-sev="info">Info</button>
+          </div>
+        </div>
+        <div id="issuesList" class="issues"></div>
+      </section>
+
+      <!-- 03 · Conflicts -->
+      <section class="view" id="view-conflicts" hidden>
+        <div class="view-head">
+          <div>
+            <p class="eyebrow">03 · Overwrite conflicts</p>
+            <h1>Who <span class="serif">wins.</span></h1>
+          </div>
+          <div class="summary" id="conflictsSummary"></div>
+        </div>
+        <p class="lede">The same file in more than one enabled pack. The pack that loads first (higher in the list) wins; the game moves declared dependencies in front of the mods that need them. Database and script collisions matter most; art and UI overrides are often intended.</p>
+        <div class="toolbar">
+          <div class="chips" id="conflictFilters">
+            <button class="chip active" data-kind="risky">DB &amp; scripts</button>
+            <button class="chip" data-kind="all">All files</button>
+          </div>
+          <input type="search" id="conflictSearch" placeholder="Filter by pack" autocomplete="off">
+        </div>
+        <div id="conflictsList" class="conflicts"></div>
+      </section>
+
+      <!-- 04 · Settings -->
+      <section class="view" id="view-settings" hidden>
+        <div class="view-head">
+          <div>
+            <p class="eyebrow">04 · Settings</p>
+            <h1>The <span class="serif">war room.</span></h1>
+          </div>
+        </div>
+        <div class="settings" id="settingsBody"></div>
+      </section>
+    </main>
+
+    <aside class="detail" id="detail" hidden aria-label="Mod details"></aside>
+  </div>
+
+  <div class="scrim" id="scrim" hidden></div>
+  <div class="dialog" id="dialog" role="dialog" aria-modal="true" hidden></div>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <div class="loading" id="loading">
+    <div class="rings"><span></span><span></span><span></span></div>
+    <p class="eyebrow">Reading the archives</p>
+    <p class="loading-label" id="loadingLabel">Scanning packs…</p>
+    <div class="progress"><div id="loadingBar"></div></div>
+  </div>
+
+  <script src="app.js" type="module"></script>
+</body>
+</html>

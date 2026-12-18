@@ -1,0 +1,938 @@
+// Warloader3 renderer. Talks to the main process through window.wl (see src/main/preload.js).
+
+const wl = window.wl;
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+const S = {
+  state: null,
+  mods: new Map(), // key -> mod
+  entries: [], // working copy of the active profile: [{ pack, enabled, workshopId, isNew }]
+  saved: '[]',
+  analysis: null,
+  view: 'mods',
+  search: '',
+  status: 'all',
+  cats: new Set(),
+  viewSort: 'order',
+  selected: null,
+  undo: [],
+  issueSev: 'all',
+  conflictKind: 'risky',
+  conflictSearch: '',
+};
+
+// ---------- helpers ----------
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const keyOf = (pack) => pack.toLowerCase();
+function fmtSize(n) {
+  if (n == null) return '—';
+  if (n < 1024) return `${n} B`;
+  const u = ['KB', 'MB', 'GB'];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${u[i]}`;
+}
+function fmtDate(sec) {
+  if (!sec) return '—';
+  const d = new Date(sec * 1000);
+  return d.toISOString().slice(0, 10);
+}
+function fmtAgo(ms) {
+  if (!ms) return 'never';
+  const s = (Date.now() - ms) / 1000;
+  if (s < 90) return 'just now';
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} days ago`;
+}
+async function api(fn, ...args) {
+  const r = await fn(...args);
+  if (!r.ok) throw new Error(r.error);
+  return r.value;
+}
+function toast(msg, kind = '') {
+  const t = document.createElement('div');
+  t.className = `toast ${kind}`;
+  t.innerHTML = msg;
+  $('#toasts').append(t);
+  setTimeout(() => t.remove(), kind === 'error' ? 9000 : 5000);
+}
+function fail(err) {
+  console.error(err);
+  toast(esc(err.message || err), 'error');
+}
+const modFor = (e) => S.mods.get(keyOf(e.pack)) || null;
+const displayName = (m, e) => (m && m.title) || (e ? e.pack : m.pack).replace(/\.pack$/i, '');
+const isDirty = () => JSON.stringify(S.entries.map(({ pack, enabled }) => [pack, enabled])) !== S.saved;
+
+// ---------- dialog ----------
+function dialog({ title, body, buttons }) {
+  return new Promise((resolve) => {
+    const d = $('#dialog');
+    d.innerHTML = `<p class="eyebrow">Warloader3</p><h2>${title}</h2>${body}<div class="buttons"></div>`;
+    const bar = $('.buttons', d);
+    const close = (v) => {
+      d.hidden = true;
+      $('#scrim').hidden = true;
+      document.removeEventListener('keydown', onKey);
+      resolve(v);
+    };
+    const onKey = (ev) => { if (ev.key === 'Escape') close(null); };
+    for (const b of buttons) {
+      const el = document.createElement('button');
+      el.className = `btn ${b.kind || 'ghost'}`;
+      el.innerHTML = b.label;
+      el.onclick = () => close(typeof b.value === 'function' ? b.value(d) : b.value);
+      bar.append(el);
+    }
+    $('#scrim').hidden = false;
+    d.hidden = false;
+    document.addEventListener('keydown', onKey);
+    const input = $('input', d);
+    (input || bar.lastChild).focus();
+  });
+}
+async function prompt(title, label, value = '') {
+  return dialog({
+    title,
+    body: `<label class="eyebrow" for="dlgInput">${esc(label)}</label><input type="text" id="dlgInput" value="${esc(value)}">`,
+    buttons: [
+      { label: 'Cancel', value: null },
+      { label: 'OK', kind: 'primary', value: (d) => $('#dlgInput', d).value.trim() || null },
+    ],
+  });
+}
+
+// ---------- state ----------
+function applyState(st, { keepEntries = false } = {}) {
+  S.state = st;
+  S.mods = new Map(st.mods.filter((m) => m.pack).map((m) => [m.key, m]));
+  if (!keepEntries) {
+    S.entries = st.active ? st.active.entries.map((e) => ({ ...e })) : [];
+    S.saved = JSON.stringify((st.active ? st.active.entries : []).map(({ pack, enabled }) => [pack, enabled]));
+    S.undo = [];
+  }
+  renderProfiles();
+  renderTopStatus();
+  renderCategoryFilters();
+  renderSidebarFoot();
+  renderAll();
+  refreshAnalysis();
+}
+
+let analyzeTimer = null;
+let analyzeSeq = 0;
+function refreshAnalysis() {
+  clearTimeout(analyzeTimer);
+  analyzeTimer = setTimeout(async () => {
+    const seq = ++analyzeSeq;
+    try {
+      const a = await api(wl.analyze, S.entries, S.state.active && S.state.active.name);
+      if (seq !== analyzeSeq) return;
+      S.analysis = a;
+      renderAll();
+      renderTopStatus();
+    } catch (e) {
+      fail(e);
+    }
+  }, 180);
+}
+
+function change(mutator) {
+  S.undo.push(JSON.stringify(S.entries));
+  if (S.undo.length > 100) S.undo.shift();
+  mutator();
+  renderAll();
+  refreshAnalysis();
+}
+
+// ---------- top bar ----------
+function renderProfiles() {
+  const sel = $('#profileSelect');
+  sel.innerHTML = S.state.profiles.map((n) => `<option ${S.state.active && S.state.active.name === n ? 'selected' : ''}>${esc(n)}</option>`).join('');
+}
+
+function renderTopStatus() {
+  const st = S.state;
+  const enabled = S.entries.filter((e) => e.enabled).length;
+  const c = (S.analysis && S.analysis.counts) || { error: 0, warn: 0, info: 0 };
+  const g = st.game || {};
+  $('#topStatus').innerHTML = `
+    <div class="stat"><span class="eyebrow">Game</span><b>${esc(g.version || '?')} <span class="muted">· build ${esc(g.buildId || '?')}</span></b></div>
+    <div class="stat"><span class="eyebrow">Enabled</span><b>${enabled} <span class="muted">/ ${S.entries.length}</span></b></div>
+    <div class="stat"><span class="eyebrow">Errors</span><b class="${c.error ? 'err' : ''}">${c.error}</b></div>
+    <div class="stat"><span class="eyebrow">Warnings</span><b class="${c.warn ? 'warn' : ''}">${c.warn}</b></div>`;
+  const dirty = isDirty();
+  $('#saveBtn').disabled = !dirty;
+  $('#saveBtn').classList.toggle('dirty', dirty);
+  $('#undoBtn').disabled = !S.undo.length;
+}
+
+function renderSidebarFoot() {
+  const st = S.state;
+  const lines = [];
+  if (st.usedMods) lines.push(`<span>used_mods.txt: <b>${st.usedMods.exists ? `${st.usedMods.count} mods` : 'not found'}</b></span>`);
+  if (st.modifiedLog) lines.push(`<span>Last game start: <b>${fmtAgo(st.modifiedLog.time)}</b> (${st.modifiedLog.count} mods)</span>`);
+  if (st.history && st.history.crashes && st.history.crashes[0]) {
+    const cr = st.history.crashes[0];
+    const after = !st.history.lastSave || cr.time > st.history.lastSave.time;
+    lines.push(`<span>Last crash dump: <b style="color:${after ? 'var(--err)' : 'inherit'}">${fmtAgo(cr.time)}</b></span>`);
+  }
+  if (st.vanilla) lines.push(`<span>Scanned ${st.mods.length} mods + ${st.vanilla.packs} game packs in ${st.scanMs} ms</span>`);
+  lines.push(`<span>Workshop data: <b>${st.workshopFetchedAt ? fmtAgo(st.workshopFetchedAt) : 'not fetched'}</b></span>`);
+  $('#sidebarFoot').innerHTML = lines.join('');
+}
+
+function renderCategoryFilters() {
+  const counts = new Map();
+  for (const m of S.state.mods) for (const c of m.categories || []) counts.set(c, (counts.get(c) || 0) + 1);
+  const none = S.state.mods.filter((m) => !(m.categories || []).length).length;
+  const cats = [...counts.keys()].sort();
+  $('#categoryFilters').innerHTML =
+    cats.map((c) => `<button class="chip ${S.cats.has(c) ? 'active' : ''}" data-cat="${esc(c)}">${esc(c)}<span class="n">${counts.get(c)}</span></button>`).join('') +
+    (none ? `<button class="chip ${S.cats.has('—') ? 'active' : ''}" data-cat="—">Uncategorised<span class="n">${none}</span></button>` : '');
+}
+
+// ---------- mods view ----------
+function filteredRows() {
+  const q = S.search.trim().toLowerCase();
+  const perMod = (S.analysis && S.analysis.perMod) || {};
+  const weekAgo = Date.now() / 1000 - 7 * 86400;
+  const rows = S.entries.map((e, i) => ({ e, i, m: modFor(e) }));
+  let out = rows.filter(({ e, m }) => {
+    if (S.status === 'enabled' && !e.enabled) return false;
+    if (S.status === 'disabled' && e.enabled) return false;
+    if (S.status === 'problems' && !perMod[keyOf(e.pack)] && m) return false;
+    if (S.status === 'new' && !e.isNew) return false;
+    if (S.status === 'recent' && !(m && m.timeUpdated > weekAgo)) return false;
+    if (S.cats.size) {
+      const cs = (m && m.categories) || [];
+      if (!(cs.length ? cs.some((c) => S.cats.has(c)) : S.cats.has('—'))) return false;
+    }
+    if (q) {
+      const hay = `${e.pack} ${(m && m.title) || ''} ${e.workshopId || ''} ${(m && m.categories || []).join(' ')}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  const sevRank = { error: 0, warn: 1, info: 2 };
+  const by = {
+    name: (a, b) => displayName(a.m, a.e).localeCompare(displayName(b.m, b.e)),
+    category: (a, b) => ((a.m && a.m.categories[0]) || '~').localeCompare((b.m && b.m.categories[0]) || '~') || a.i - b.i,
+    size: (a, b) => ((b.m && b.m.packSize) || 0) - ((a.m && a.m.packSize) || 0),
+    updated: (a, b) => ((b.m && b.m.timeUpdated) || 0) - ((a.m && a.m.timeUpdated) || 0),
+    status: (a, b) => (sevRank[perMod[keyOf(a.e.pack)]] ?? (a.m ? 3 : -1)) - (sevRank[perMod[keyOf(b.e.pack)]] ?? (b.m ? 3 : -1)) || a.i - b.i,
+  }[S.viewSort];
+  if (by) out = [...out].sort(by);
+  return out;
+}
+
+function statusCell(e, m) {
+  if (!m) return e.enabled ? '<span class="sev error">Missing</span>' : '<span class="sev info">Missing</span>';
+  const perMod = (S.analysis && S.analysis.perMod) || {};
+  const sev = perMod[keyOf(e.pack)];
+  if (!S.analysis) return '<span class="muted">…</span>';
+  if (!e.enabled) return '<span class="muted">Off</span>';
+  if (sev === 'error') return '<span class="sev error">Error</span>';
+  if (sev === 'warn') return '<span class="sev warn">Warning</span>';
+  if (sev === 'info') return '<span class="sev info">Note</span>';
+  return '<span class="sev ok">OK</span>';
+}
+
+function thumbFor(m) {
+  if (!m) return '<div class="thumb blank">—</div>';
+  const src = m.preview ? `file://${encodeURI(m.preview).replace(/#/g, '%23').replace(/\?/g, '%3F')}` : m.previewUrl;
+  return src ? `<img class="thumb" loading="lazy" src="${esc(src)}" alt="">` : '<div class="thumb blank">PACK</div>';
+}
+
+function renderMods() {
+  const rows = filteredRows();
+  const effIndex = new Map(((S.analysis && S.analysis.effectiveOrder) || []).map((p, i) => [keyOf(p), i + 1]));
+  let enabledPos = 0;
+  const enabledPosMap = new Map();
+  S.entries.forEach((e) => { if (e.enabled) enabledPosMap.set(keyOf(e.pack), ++enabledPos); });
+  const draggable = S.viewSort === 'order';
+  $('#modsTable').classList.toggle('nosort', !draggable);
+  $('#modsBody').innerHTML = rows
+    .map(({ e, i, m }) => {
+      const k = keyOf(e.pack);
+      const pos = enabledPosMap.get(k);
+      const eff = effIndex.get(k);
+      const moved = e.enabled && eff && pos && eff < pos; // the game pulls this pack forward for a mod that needs it
+      const cats = (m && m.categories) || [];
+      return `<tr data-i="${i}" draggable="${draggable}" class="${e.enabled ? '' : 'off'} ${m ? '' : 'missing'} ${S.selected === k ? 'selected' : ''}">
+        <td class="handle" title="Drag to reorder">⋮⋮</td>
+        <td class="num-cell">${e.enabled ? pos : '·'}${moved ? `<span class="eff" title="The game loads this pack earlier, at position ${eff}, because a mod above it declares it as a dependency">↑ ${eff}</span>` : ''}</td>
+        <td><button class="toggle ${e.enabled ? 'on' : ''}" data-toggle="${i}" aria-label="${e.enabled ? 'Disable' : 'Enable'} ${esc(e.pack)}" aria-pressed="${e.enabled}"></button></td>
+        <td>${thumbFor(m)}</td>
+        <td><span class="name-main">${esc(displayName(m, e))}${e.isNew ? '<span class="tag-new">NEW</span>' : ''}</span><span class="name-sub">${esc(e.pack)}${m && m.source === 'data' ? ' · data/' : ''}</span></td>
+        <td>${e.workshopId ? `<a class="ws-link" href="#" data-ws="${esc(e.workshopId)}">${esc(e.workshopId)}</a>` : '<span class="muted">local</span>'}</td>
+        <td><div class="cats">${cats.slice(0, 3).map((c) => `<span class="cat ${m.categorySource === 'inferred' ? 'inferred' : ''}" title="${m.categorySource === 'inferred' ? 'Guessed from the pack contents' : m.categorySource === 'custom' ? 'Set by you' : 'Steam Workshop tag'}">${esc(c)}</span>`).join('')}</div></td>
+        <td class="size-cell">${m ? fmtSize(m.packSize) : '—'}</td>
+        <td class="date-cell">${m ? fmtDate(m.timeUpdated) : '—'}</td>
+        <td>${statusCell(e, m)}</td>
+      </tr>`;
+    })
+    .join('');
+  const empty = $('#modsEmpty');
+  empty.hidden = rows.length > 0;
+  empty.textContent = S.entries.length ? 'No mods match the filters.' : 'No mods found. Check the paths under Settings.';
+
+  const enabled = S.entries.filter((e) => e.enabled).length;
+  const missing = S.entries.filter((e) => e.enabled && !modFor(e)).length;
+  $('#modsSummary').innerHTML = `
+    <div class="stat"><span class="eyebrow">Shown</span><b>${rows.length}</b></div>
+    <div class="stat"><span class="eyebrow">Enabled</span><b>${enabled}</b></div>
+    <div class="stat"><span class="eyebrow">Missing</span><b style="color:${missing ? 'var(--err)' : 'inherit'}">${missing}</b></div>`;
+  $('#navModsCount').textContent = `${enabled}`;
+}
+
+function renderNavCounts() {
+  const c = (S.analysis && S.analysis.counts) || null;
+  const b = $('#navIssuesCount');
+  b.className = 'badge';
+  if (c) {
+    b.textContent = `${c.error + c.warn}`;
+    if (c.error) b.classList.add('err');
+    else if (c.warn) b.classList.add('warn');
+  }
+  $('#navConflictsCount').textContent = S.analysis ? `${S.analysis.conflicts.length}` : '';
+}
+
+// ---------- drag & drop ----------
+let dragFrom = null;
+function setupDrag() {
+  const body = $('#modsBody');
+  body.addEventListener('dragstart', (ev) => {
+    const tr = ev.target.closest('tr');
+    if (!tr || S.viewSort !== 'order') return;
+    dragFrom = Number(tr.dataset.i);
+    tr.classList.add('dragging');
+    ev.dataTransfer.effectAllowed = 'move';
+    ev.dataTransfer.setData('text/plain', String(dragFrom));
+  });
+  body.addEventListener('dragend', () => {
+    dragFrom = null;
+    $$('#modsBody tr').forEach((r) => r.classList.remove('dragging', 'drop-before', 'drop-after'));
+  });
+  body.addEventListener('dragover', (ev) => {
+    if (dragFrom == null) return;
+    ev.preventDefault();
+    const tr = ev.target.closest('tr');
+    $$('#modsBody tr').forEach((r) => r.classList.remove('drop-before', 'drop-after'));
+    if (!tr) return;
+    const after = ev.offsetY > tr.offsetHeight / 2 || ev.clientY > tr.getBoundingClientRect().top + tr.offsetHeight / 2;
+    tr.classList.add(after ? 'drop-after' : 'drop-before');
+    // autoscroll near edges
+    const main = $('#main');
+    const r = main.getBoundingClientRect();
+    if (ev.clientY < r.top + 80) main.scrollTop -= 14;
+    else if (ev.clientY > r.bottom - 60) main.scrollTop += 14;
+  });
+  body.addEventListener('drop', (ev) => {
+    ev.preventDefault();
+    const tr = ev.target.closest('tr');
+    if (dragFrom == null || !tr) return;
+    const to = Number(tr.dataset.i);
+    const after = tr.classList.contains('drop-after');
+    moveEntry(dragFrom, to, after);
+  });
+}
+
+function moveEntry(from, to, after) {
+  if (from === to) return;
+  change(() => {
+    const [item] = S.entries.splice(from, 1);
+    let idx = to > from ? to - 1 : to;
+    if (after) idx += 1;
+    S.entries.splice(idx, 0, item);
+  });
+}
+
+// ---------- detail panel ----------
+function openDetail(key) {
+  S.selected = key;
+  renderDetail();
+  renderMods();
+}
+
+function renderDetail() {
+  const panel = $('#detail');
+  const idx = S.entries.findIndex((e) => keyOf(e.pack) === S.selected);
+  if (idx < 0) {
+    panel.hidden = true;
+    $('.layout').classList.remove('with-detail');
+    return;
+  }
+  $('.layout').classList.add('with-detail');
+  const e = S.entries[idx];
+  const m = modFor(e);
+  const issues = ((S.analysis && S.analysis.issues) || []).filter((i) => keyOf(i.mod) === S.selected);
+  const conflicts = ((S.analysis && S.analysis.conflicts) || []).filter((c) => keyOf(c.winner) === S.selected || keyOf(c.loser) === S.selected);
+  const img = m && (m.preview ? `file://${encodeURI(m.preview).replace(/#/g, '%23').replace(/\?/g, '%3F')}` : m.previewUrl);
+  panel.hidden = false;
+  panel.innerHTML = `
+    <button class="close" id="detailClose" aria-label="Close details">✕</button>
+    ${img ? `<img class="preview" src="${esc(img)}" alt="">` : ''}
+    <div>
+      <p class="eyebrow">${m ? esc((m.categories || []).join(' · ') || 'Mod') : 'Missing pack'}</p>
+      <h2>${esc(displayName(m, e))}</h2>
+    </div>
+    <div class="actions">
+      <button class="btn ${e.enabled ? 'outline' : 'primary'} sm" data-d="toggle">${e.enabled ? 'Disable' : 'Enable'}</button>
+      <button class="btn ghost sm" data-d="top">Move to top</button>
+      <button class="btn ghost sm" data-d="bottom">Move to bottom</button>
+      ${e.workshopId ? '<button class="btn ghost sm" data-d="ws">Workshop page ↗</button>' : ''}
+      ${m ? '<button class="btn ghost sm" data-d="folder">Open folder</button>' : ''}
+    </div>
+    <dl class="kv">
+      <dt>Pack</dt><dd class="mono">${esc(e.pack)}</dd>
+      <dt>Workshop ID</dt><dd class="mono">${esc(e.workshopId || '—')}</dd>
+      ${m ? `
+      <dt>Location</dt><dd class="mono">${esc(m.source === 'data' ? 'data/' : `workshop/${m.workshopId}`)}</dd>
+      <dt>Pack type</dt><dd>${esc(m.type || '?')}</dd>
+      <dt>Size</dt><dd>${fmtSize(m.packSize)}${m.acfSize && m.dirSize !== m.acfSize ? ` <span style="color:var(--warn)">(Steam expects ${fmtSize(m.acfSize)} for the folder)</span>` : ''}</dd>
+      <dt>Updated</dt><dd>${fmtDate(m.timeUpdated)}</dd>
+      <dt>Files</dt><dd>${m.fileCount} · ${m.dbTables} DB table${m.dbTables === 1 ? '' : 's'}</dd>
+      <dt>Requires</dt><dd>${m.dependencies.length ? m.dependencies.map(esc).join('<br>') : '—'}</dd>
+      ${m.subscriptions ? `<dt>Subscribers</dt><dd>${m.subscriptions.toLocaleString()}</dd>` : ''}` : ''}
+    </dl>
+    ${issues.length ? `<div><p class="eyebrow">Issues</p><ul class="plain">${issues.map((i) => `<li><span class="sev ${i.severity}">${esc(i.title)}</span><div class="muted" style="margin:3px 0 0 13px">${esc(i.detail || '')}</div></li>`).join('')}</ul></div>` : ''}
+    ${conflicts.length ? `<div><p class="eyebrow">Overwrite conflicts</p><ul class="plain">${conflicts.slice(0, 12).map((c) => `<li>${keyOf(c.winner) === S.selected ? `Wins over <b>${esc(c.loser)}</b>` : `Loses to <b>${esc(c.winner)}</b>`} <span class="muted">· ${c.count} file${c.count === 1 ? '' : 's'}</span></li>`).join('')}</ul></div>` : ''}
+    ${m && m.description ? `<div><p class="eyebrow">Workshop description</p><div class="desc">${esc(m.description.replace(/\[\/?[a-z0-9*]+(=[^\]]*)?\]/gi, ''))}</div></div>` : ''}
+    ${m ? `<div><p class="eyebrow">Categories (comma separated, empty = Workshop tags)</p><input type="text" id="catInput" value="${esc(m.categorySource === 'custom' ? m.categories.join(', ') : '')}" placeholder="${esc((m.categories || []).join(', '))}"></div>
+    <div><p class="eyebrow">Your notes</p><textarea class="note-box" id="noteInput" placeholder="Why it is in this list, known issues…">${esc(m.note || '')}</textarea></div>` : ''}
+  `;
+  $('#detailClose').onclick = () => { S.selected = null; panel.hidden = true; $('.layout').classList.remove('with-detail'); renderMods(); };
+  panel.onclick = async (ev) => {
+    const b = ev.target.closest('[data-d]');
+    if (!b) return;
+    const i = S.entries.findIndex((x) => keyOf(x.pack) === S.selected);
+    const act = b.dataset.d;
+    try {
+      if (act === 'toggle') change(() => { S.entries[i].enabled = !S.entries[i].enabled; });
+      else if (act === 'top') change(() => S.entries.unshift(...S.entries.splice(i, 1)));
+      else if (act === 'bottom') change(() => S.entries.push(...S.entries.splice(i, 1)));
+      else if (act === 'ws') await api(wl.openWorkshop, S.entries[i].workshopId);
+      else if (act === 'folder') await api(wl.openPath, modFor(S.entries[i]).dir);
+      renderDetail();
+    } catch (err) { fail(err); }
+  };
+  const saveMeta = async (patch) => {
+    try {
+      const updated = await api(wl.setModMeta, S.selected, patch);
+      if (updated) {
+        S.mods.set(updated.key, updated);
+        const sm = S.state.mods.findIndex((x) => x.key === updated.key);
+        if (sm >= 0) S.state.mods[sm] = updated;
+        renderCategoryFilters();
+        renderMods();
+      }
+    } catch (err) { fail(err); }
+  };
+  const cat = $('#catInput');
+  if (cat) cat.onchange = () => saveMeta({ categories: cat.value.split(',').map((s) => s.trim()).filter(Boolean) });
+  const note = $('#noteInput');
+  if (note) note.onchange = () => saveMeta({ note: note.value });
+}
+
+// ---------- issues ----------
+const CODE_LABEL = {
+  MISSING_PACK: 'Missing pack', PACK_UNREADABLE: 'Unreadable pack', MISSING_DEPENDENCY: 'Missing dependency',
+  OUTDATED_TABLES: 'Outdated for this game version', REPLACES_VANILLA_TABLE: 'Replaces vanilla tables', NATIVE_CODE: 'Native code',
+  FOREIGN_DLL: 'Foreign DLLs', LOCAL_MODIFIED: 'Changed locally', UPDATE_PENDING: 'Update pending', WORKSHOP_UNAVAILABLE: 'Removed from Workshop',
+  UPDATED_SINCE_GOOD: 'Recently updated', MOVIE_PACK: 'Always loaded', DUPLICATE_PACK: 'Duplicate pack', PATCH_WITHOUT_BASE: 'Patch without base mod',
+  CONFLICT: 'Script / DB conflict',
+};
+
+function renderIssues() {
+  const a = S.analysis;
+  const list = $('#issuesList');
+  if (!a) {
+    list.innerHTML = '<p class="muted">Analysing…</p>';
+    return;
+  }
+  const issues = a.issues.filter((i) => S.issueSev === 'all' || i.severity === S.issueSev);
+  $('#issuesSummary').innerHTML = `
+    <div class="stat"><span class="eyebrow">Errors</span><b style="color:${a.counts.error ? 'var(--err)' : 'inherit'}">${a.counts.error}</b></div>
+    <div class="stat"><span class="eyebrow">Warnings</span><b style="color:${a.counts.warn ? 'var(--warn)' : 'inherit'}">${a.counts.warn}</b></div>
+    <div class="stat"><span class="eyebrow">Info</span><b>${a.counts.info}</b></div>`;
+  if (!issues.length) {
+    list.innerHTML = `<div class="ok-banner"><h2>All quiet on the <span class="serif">front.</span></h2><p>No ${S.issueSev === 'all' ? '' : S.issueSev + ' '}issues for the enabled mods.</p></div>`;
+    return;
+  }
+  const groups = new Map();
+  for (const i of issues) {
+    const g = groups.get(i.code) || [];
+    g.push(i);
+    groups.set(i.code, g);
+  }
+  list.innerHTML = [...groups.entries()]
+    .map(([code, items]) => `
+      <div class="issue-group">
+        <h3>${esc(CODE_LABEL[code] || code)} <span class="eyebrow">${items.length}</span></h3>
+        ${items.map((i) => {
+          const idx = a.issues.indexOf(i);
+          return `<div class="issue ${i.severity}">
+            <span class="sev ${i.severity}"></span>
+            <div><div class="t">${esc(i.title)}</div>${i.detail ? `<div class="d">${esc(i.detail)}</div>` : ''}</div>
+            <div class="fix">
+              ${i.fix ? `<button class="btn outline sm" data-fix="${idx}">${i.fix.action === 'enable' ? `Enable ${esc(i.fix.pack)}` : 'Disable mod'}</button>` : ''}
+              ${S.entries.some((e) => keyOf(e.pack) === keyOf(i.mod)) ? `<button class="btn ghost sm" data-show="${esc(i.mod)}">Show</button>` : ''}
+            </div>
+          </div>`;
+        }).join('')}
+      </div>`)
+    .join('');
+}
+
+function applyFix(fix) {
+  const i = S.entries.findIndex((e) => keyOf(e.pack) === keyOf(fix.pack));
+  if (i < 0) return;
+  change(() => { S.entries[i].enabled = fix.action === 'enable'; });
+  toast(`${fix.action === 'enable' ? 'Enabled' : 'Disabled'} <b>${esc(fix.pack)}</b>. Save the profile to keep it.`);
+}
+
+// ---------- conflicts ----------
+function renderConflicts() {
+  const a = S.analysis;
+  const list = $('#conflictsList');
+  if (!a) {
+    list.innerHTML = '<p class="muted">Analysing…</p>';
+    return;
+  }
+  const q = S.conflictSearch.toLowerCase();
+  const all = a.conflicts;
+  const shown = all.filter((c) => (S.conflictKind === 'all' || c.kinds.db || c.kinds.script) && (!q || c.winner.toLowerCase().includes(q) || c.loser.toLowerCase().includes(q)));
+  const files = all.reduce((n, c) => n + c.count, 0);
+  $('#conflictsSummary').innerHTML = `
+    <div class="stat"><span class="eyebrow">Pairs</span><b>${all.length}</b></div>
+    <div class="stat"><span class="eyebrow">DB / script pairs</span><b style="color:var(--warn)">${all.filter((c) => c.kinds.db || c.kinds.script).length}</b></div>
+    <div class="stat"><span class="eyebrow">Files overridden</span><b>${files.toLocaleString()}</b></div>`;
+  if (!shown.length) {
+    list.innerHTML = '<div class="ok-banner"><h2>No <span class="serif">collisions.</span></h2><p>No enabled packs overwrite each other here.</p></div>';
+    return;
+  }
+  list.innerHTML = shown
+    .slice(0, 400)
+    .map((c) => `<details class="conflict">
+      <summary>
+        <span class="w" title="${esc(c.winner)}">${esc(c.winner)}</span>
+        <span class="vs" title="wins over">›</span>
+        <span class="l" title="${esc(c.loser)}">${esc(c.loser)}</span>
+        <span class="kinds">${Object.entries(c.kinds).sort((x, y) => y[1] - x[1]).map(([k, v]) => `<span class="kind ${k}">${v} ${k}</span>`).join('')}</span>
+      </summary>
+      <div class="files">${c.files.map(esc).join('<br>')}${c.count > c.files.length ? `<br>… and ${c.count - c.files.length} more` : ''}</div>
+    </details>`)
+    .join('') + (shown.length > 400 ? `<p class="muted">${shown.length - 400} more pairs; use the filter.</p>` : '');
+}
+
+// ---------- settings ----------
+async function renderSettings() {
+  const st = S.state;
+  const inst = st.install || {};
+  let info = null;
+  try { info = await api(wl.launchInfo); } catch (e) { info = { error: e.message }; }
+  const linux = st.platform !== 'win32';
+  const method = st.settings.launchMethod;
+  const pathRow = (label, p) => `<dt>${label}</dt><dd class="${p ? '' : 'missing'}">${esc(p || 'not found')}</dd>`;
+  $('#settingsBody').innerHTML = `
+    <div class="card">
+      <p class="eyebrow">Launch</p>
+      <h3>How Warloader3 starts the game</h3>
+      <p>Warloader3 writes <span class="mono">used_mods.txt</span> itself and starts <span class="mono">Warhammer3.exe used_mods.txt;</span> directly. CA's launcher is skipped, so it cannot overwrite your list.</p>
+      ${linux ? `
+      <label class="radio"><input type="radio" name="lm" value="proton" ${method === 'proton' ? 'checked' : ''}><div><b>Proton, direct (recommended)</b><span>Runs the game with the Proton build Steam uses for it (${esc(inst.compatTool || 'none found')}), in its own prefix. Steam must be running.</span></div></label>
+      <label class="radio"><input type="radio" name="lm" value="steam" ${method === 'steam' ? 'checked' : ''}><div><b>Through Steam</b><span>Calls <span class="mono">steam -applaunch 1142710</span>. Needs the launch option below in the game's Steam properties, or CA's launcher starts instead.</span></div></label>
+      <div class="codebox" id="steamOpt">${esc(st.steamLaunchOption)}<button class="btn outline sm" id="copyOpt">Copy</button></div>` : `
+      <label class="radio"><input type="radio" name="lm" value="direct" ${method === 'direct' ? 'checked' : ''}><div><b>Direct</b><span>Starts Warhammer3.exe from the game folder. Steam must be running.</span></div></label>
+      <label class="radio"><input type="radio" name="lm" value="steam" ${method === 'steam' ? 'checked' : ''}><div><b>Through Steam</b><span>Calls steam.exe -applaunch 1142710. Needs a launch option that skips CA's launcher.</span></div></label>`}
+      ${info && info.planned ? `<p class="muted">Command: <span class="mono">${esc([info.planned.cmd, ...info.planned.args].join(' '))}</span></p>` : ''}
+      ${info && info.error ? `<p style="color:var(--err)">${esc(info.error)}</p>` : ''}
+      <p class="muted">Steam is ${info && info.steamRunning ? '<b style="color:var(--info)">running</b>' : '<b style="color:var(--warn)">not running</b>'}.${st.dryLaunch ? ' <b style="color:var(--warn)">Dry-run mode: the game is not actually started (WARLOADER_DRY_LAUNCH=1).</b>' : ''}</p>
+    </div>
+
+    <div class="card">
+      <p class="eyebrow">Installation</p>
+      <h3>Detected paths</h3>
+      <dl class="paths">
+        ${pathRow('Steam', inst.steamRoot)}
+        ${pathRow('Game folder', inst.gameDir)}
+        ${pathRow('Workshop content', inst.workshopDir)}
+        ${pathRow('used_mods.txt', inst.usedModsPath)}
+        ${linux ? pathRow('Proton prefix', inst.prefixDir) : ''}
+        ${linux ? pathRow('Proton', inst.protonDir) : ''}
+        ${pathRow('Game data (logs, saves)', inst.appDataDir)}
+        <dt>Game version</dt><dd>${esc((st.game && st.game.version) || '?')} · build ${esc((st.game && st.game.buildId) || '?')}</dd>
+        <dt>Warloader3 config</dt><dd>${esc(st.configDir)}</dd>
+        <dt>used_mods.txt backups</dt><dd>${esc(st.backupDir)}</dd>
+      </dl>
+      <div class="actions" style="display:flex;gap:6px;flex-wrap:wrap">
+        ${inst.gameDir ? '<button class="btn ghost sm" data-open="gameDir">Open game folder</button>' : ''}
+        ${inst.appDataDir ? '<button class="btn ghost sm" data-open="appDataDir">Open logs &amp; saves</button>' : ''}
+        <button class="btn ghost sm" data-open="backupDir">Open backups</button>
+      </div>
+      <p class="eyebrow" style="margin-top:8px">Overrides (leave empty for auto-detect)</p>
+      <label class="muted">Steam folder<input type="text" id="ovSteam" value="${esc(st.settings.steamRoot)}" placeholder="${esc(inst.steamRoot || '')}"></label>
+      <label class="muted">Game folder<input type="text" id="ovGame" value="${esc(st.settings.gameDir)}" placeholder="${esc(inst.gameDir || '')}"></label>
+      <div><button class="btn outline sm" id="saveOverrides">Save and rescan</button></div>
+    </div>
+
+    <div class="card">
+      <p class="eyebrow">Steam Workshop</p>
+      <h3>Titles and categories</h3>
+      <p>Mod titles, Workshop categories and update times come from Steam's public Web API. Only the Workshop ids of your installed mods are sent; no account or key is used.</p>
+      <label class="check"><input type="checkbox" id="wsToggle" ${st.settings.checkWorkshop ? 'checked' : ''}> Fetch Workshop data (cached for 12 hours)</label>
+      <div><button class="btn outline sm" id="wsRefresh">Refresh now</button></div>
+    </div>
+
+    <div class="card">
+      <p class="eyebrow">About</p>
+      <h3>Warloader3 <span class="serif">v${esc(st.version)}</span></h3>
+      <p>Not affiliated with Creative Assembly, SEGA or Games Workshop. Total War and Warhammer are trademarks of their respective owners.</p>
+    </div>`;
+
+  $$('input[name="lm"]').forEach((r) => (r.onchange = async () => {
+    try {
+      S.state.settings = await api(wl.setSettings, { launchMethod: r.value });
+      renderSettings();
+    } catch (e) { fail(e); }
+  }));
+  const copy = $('#copyOpt');
+  if (copy) copy.onclick = async () => { await api(wl.copyText, st.steamLaunchOption); toast('Launch option copied. Paste it in Steam → Warhammer III → Properties → Launch options.'); };
+  $$('[data-open]').forEach((b) => (b.onclick = () => {
+    const p = b.dataset.open === 'backupDir' ? st.backupDir : inst[b.dataset.open];
+    api(wl.openPath, p).catch(fail);
+  }));
+  $('#saveOverrides').onclick = async () => {
+    try {
+      S.state.settings = await api(wl.setSettings, { steamRoot: $('#ovSteam').value.trim(), gameDir: $('#ovGame').value.trim() });
+      await rescan();
+    } catch (e) { fail(e); }
+  };
+  $('#wsToggle').onchange = async (ev) => {
+    S.state.settings = await api(wl.setSettings, { checkWorkshop: ev.target.checked });
+  };
+  $('#wsRefresh').onclick = async () => {
+    try {
+      const st2 = await api(wl.refreshWorkshop);
+      applyState(st2, { keepEntries: true });
+      toast('Workshop data refreshed.');
+    } catch (e) { fail(e); }
+  };
+}
+
+// ---------- launch / write ----------
+async function confirmWrite(preview, launching) {
+  const parts = [];
+  parts.push(`<p>${launching ? 'Warloader3 writes the mod list and starts the game.' : 'Warloader3 writes the mod list.'} <span class="mono">${esc(preview.path)}</span> gets <b>${preview.count}</b> mods. The previous file is backed up first.</p>`);
+  if (preview.skipped.length) {
+    parts.push(`<p style="color:var(--warn)">${preview.skipped.length} enabled pack${preview.skipped.length > 1 ? 's are' : ' is'} missing or unreadable and will be left out (a missing pack in the list crashes the game):</p><ul>${preview.skipped.map((p) => `<li class="diffline rem">${esc(p)}</li>`).join('')}</ul>`);
+  }
+  if (preview.externalChange) parts.push('<p style="color:var(--warn)">The current file was changed by another program since Warloader3 last wrote it (CA\'s launcher or another mod manager).</p>');
+  if (preview.added.length || preview.removed.length) {
+    parts.push(`<ul>${preview.added.map((p) => `<li class="diffline add">+ ${esc(p)}</li>`).join('')}${preview.removed.map((p) => `<li class="diffline rem">− ${esc(p)}</li>`).join('')}</ul>`);
+  } else if (preview.unchanged) parts.push('<p class="muted">The file is already up to date.</p>');
+  else if (preview.orderChanged) parts.push('<p class="muted">Same mods, new load order.</p>');
+  const errors = (S.analysis && S.analysis.counts.error) || 0;
+  if (errors) parts.push(`<p style="color:var(--err)">${errors} error${errors > 1 ? 's' : ''} in the Issues list. The game may crash.</p>`);
+  return dialog({
+    title: launching ? 'Launch Warhammer <span class="serif">III</span>' : 'Write <span class="serif">used_mods.txt</span>',
+    body: parts.join(''),
+    buttons: [
+      { label: 'Cancel', value: null },
+      ...(launching ? [{ label: 'Only write the file', kind: 'outline', value: 'write' }] : []),
+      { label: launching ? 'Write &amp; launch <span class="arrow">↗</span>' : 'Write file', kind: 'primary', value: launching ? 'launch' : 'write' },
+    ],
+  });
+}
+
+async function launch() {
+  try {
+    const preview = await api(wl.previewUsedMods, S.entries);
+    const choice = await confirmWrite(preview, true);
+    if (!choice) return;
+    const name = S.state.active && S.state.active.name;
+    if (choice === 'write') {
+      const r = await api(wl.writeUsedMods, name, S.entries);
+      markSaved();
+      toast(`Wrote <b>${r.count}</b> mods to used_mods.txt${r.backup ? ' (backup kept)' : ''}.`);
+      return;
+    }
+    const r = await api(wl.launch, name, S.entries);
+    markSaved();
+    const l = r.launch;
+    toast(l.dryRun
+      ? `Dry run: would start <span class="mono">${esc([l.cmd, ...l.args].join(' '))}</span>`
+      : `Starting Warhammer III with <b>${r.written.count}</b> mods. ${l.notes.map(esc).join(' ')}`);
+  } catch (e) {
+    fail(e);
+  }
+}
+
+function markSaved() {
+  S.saved = JSON.stringify(S.entries.map(({ pack, enabled }) => [pack, enabled]));
+  S.entries.forEach((e) => delete e.isNew);
+  renderTopStatus();
+  renderMods();
+}
+
+async function saveProfile() {
+  try {
+    const name = S.state.active.name;
+    await api(wl.saveProfile, name, S.entries);
+    markSaved();
+    toast(`Profile <b>${esc(name)}</b> saved.`);
+  } catch (e) { fail(e); }
+}
+
+// ---------- profiles menu ----------
+async function guardUnsaved() {
+  if (!isDirty()) return true;
+  const r = await dialog({
+    title: 'Unsaved <span class="serif">changes</span>',
+    body: `<p>The profile <b>${esc(S.state.active.name)}</b> has changes that are not saved.</p>`,
+    buttons: [{ label: 'Cancel', value: null }, { label: 'Discard', kind: 'outline', value: 'discard' }, { label: 'Save', kind: 'primary', value: 'save' }],
+  });
+  if (!r) return false;
+  if (r === 'save') await saveProfile();
+  return true;
+}
+
+async function profileAction(act) {
+  const active = S.state.active && S.state.active.name;
+  try {
+    if (act === 'new' || act === 'copy' || act === 'usedmods') {
+      if (!(await guardUnsaved())) return;
+      const def = act === 'copy' ? `${active} copy` : act === 'usedmods' ? 'From used_mods.txt' : 'New profile';
+      const name = await prompt(act === 'copy' ? 'Duplicate profile' : 'New profile', 'Name', def);
+      if (!name) return;
+      applyState(await api(wl.createProfile, name, act === 'copy' ? 'copy' : act === 'usedmods' ? 'usedmods' : 'empty', act === 'copy' ? S.entries : null));
+      toast(`Profile <b>${esc(name)}</b> created.`);
+    } else if (act === 'rename') {
+      const name = await prompt('Rename profile', 'New name', active);
+      if (!name || name === active) return;
+      if (isDirty()) await api(wl.saveProfile, active, S.entries);
+      applyState(await api(wl.renameProfile, active, name));
+    } else if (act === 'delete') {
+      const ok = await dialog({
+        title: 'Delete <span class="serif">profile</span>',
+        body: `<p>Delete the profile <b>${esc(active)}</b>? Your mods and used_mods.txt are not touched.</p>`,
+        buttons: [{ label: 'Cancel', value: false }, { label: 'Delete', kind: 'danger', value: true }],
+      });
+      if (!ok) return;
+      applyState(await api(wl.deleteProfile, active));
+    } else if (act === 'export') {
+      const p = await api(wl.exportProfile, active, S.entries);
+      if (p) toast(`Exported to <span class="mono">${esc(p)}</span>`);
+    } else if (act === 'import') {
+      if (!(await guardUnsaved())) return;
+      const st = await api(wl.importProfile);
+      if (st) { applyState(st); toast(`Imported as <b>${esc(st.active.name)}</b>.`); }
+    }
+  } catch (e) { fail(e); }
+}
+
+// ---------- views ----------
+function showView(v) {
+  S.view = v;
+  $$('.nav').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
+  $$('.view').forEach((s) => (s.hidden = s.id !== `view-${v}`));
+  $('#filters').style.display = v === 'mods' ? '' : 'none';
+  if (v !== 'mods') { $('#detail').hidden = true; $('.layout').classList.remove('with-detail'); }
+  else if (S.selected) renderDetail();
+  renderAll();
+  if (v === 'settings') renderSettings();
+  $('#main').scrollTop = 0;
+}
+
+function renderAll() {
+  renderNavCounts();
+  renderTopStatus();
+  if (S.view === 'mods') {
+    renderMods();
+    if (S.selected && !$('#detail').hidden) renderDetail();
+  } else if (S.view === 'issues') renderIssues();
+  else if (S.view === 'conflicts') renderConflicts();
+}
+
+async function rescan(opts = {}) {
+  const loading = $('#loading');
+  loading.classList.remove('done');
+  loading.hidden = false;
+  try {
+    const st = await api(wl.scan, opts);
+    applyState(st);
+    if (st.workshopError) toast(`Workshop data not refreshed: ${esc(st.workshopError)}`, 'error');
+    if (st.install && st.install.errors && st.install.errors.length) {
+      toast(esc(st.install.errors.join(' ')), 'error');
+      showView('settings');
+    }
+  } catch (e) {
+    fail(e);
+  } finally {
+    loading.classList.add('done');
+    setTimeout(() => (loading.hidden = true), 320);
+  }
+}
+
+// ---------- wiring ----------
+function wire() {
+  wl.onProgress((p) => {
+    $('#loadingBar').style.width = `${Math.round((p.done / Math.max(1, p.total)) * 100)}%`;
+    $('#loadingLabel').textContent = p.label === 'done' ? 'Checking compatibility…' : p.label;
+  });
+  $$('.nav').forEach((b) => (b.onclick = () => showView(b.dataset.view)));
+  $('#search').oninput = (ev) => { S.search = ev.target.value; renderMods(); };
+  $('#statusFilters').onclick = (ev) => {
+    const b = ev.target.closest('[data-status]');
+    if (!b) return;
+    S.status = b.dataset.status;
+    $$('#statusFilters .chip').forEach((c) => c.classList.toggle('active', c === b));
+    renderMods();
+  };
+  $('#categoryFilters').onclick = (ev) => {
+    const b = ev.target.closest('[data-cat]');
+    if (!b) return;
+    const c = b.dataset.cat;
+    if (S.cats.has(c)) S.cats.delete(c);
+    else S.cats.add(c);
+    b.classList.toggle('active');
+    renderMods();
+  };
+  $('#viewSort').onchange = (ev) => { S.viewSort = ev.target.value; renderMods(); };
+  $('#modsBody').addEventListener('click', (ev) => {
+    const t = ev.target.closest('[data-toggle]');
+    if (t) {
+      const i = Number(t.dataset.toggle);
+      change(() => { S.entries[i].enabled = !S.entries[i].enabled; });
+      return;
+    }
+    const ws = ev.target.closest('[data-ws]');
+    if (ws) {
+      ev.preventDefault();
+      api(wl.openWorkshop, ws.dataset.ws).catch(fail);
+      return;
+    }
+    const tr = ev.target.closest('tr');
+    if (tr) openDetail(keyOf(S.entries[Number(tr.dataset.i)].pack));
+  });
+  setupDrag();
+
+  $('#sortSmartBtn').onclick = async () => {
+    try {
+      const sorted = await api(wl.sortEntries, S.entries, 'smart');
+      change(() => { S.entries = sorted.map((e) => ({ ...e, isNew: S.entries.find((x) => x.pack === e.pack)?.isNew })); });
+      toast('Sorted: enabled mods alphabetically, each dependency directly above the mod that needs it. Disabled and missing mods at the bottom.');
+    } catch (e) { fail(e); }
+  };
+  $('#sortAlphaBtn').onclick = async () => {
+    try {
+      const sorted = await api(wl.sortEntries, S.entries, 'alpha');
+      change(() => { S.entries = sorted.map((e) => ({ ...e, isNew: S.entries.find((x) => x.pack === e.pack)?.isNew })); });
+    } catch (e) { fail(e); }
+  };
+  $('#undoBtn').onclick = undo;
+  $('#enableShownBtn').onclick = () => setShown(true);
+  $('#disableShownBtn').onclick = () => setShown(false);
+  $('#markGoodBtn').onclick = async () => {
+    try {
+      const name = S.state.active.name;
+      const p = await api(wl.markKnownGood, name, S.entries);
+      S.state.active.knownGood = p.knownGood;
+      markSaved();
+      refreshAnalysis();
+      toast(`Marked <b>${esc(name)}</b> as working. Mods updated after now will be flagged.`);
+    } catch (e) { fail(e); }
+  };
+  $('#saveBtn').onclick = saveProfile;
+  $('#launchBtn').onclick = launch;
+
+  $('#profileSelect').onchange = async (ev) => {
+    const name = ev.target.value;
+    if (!(await guardUnsaved())) { renderProfiles(); return; }
+    try { applyState(await api(wl.activateProfile, name)); } catch (e) { fail(e); }
+  };
+  const menuBtn = $('#profileMenuBtn');
+  const menu = $('#profileMenu');
+  menuBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    menu.hidden = !menu.hidden;
+    menuBtn.setAttribute('aria-expanded', String(!menu.hidden));
+  };
+  menu.onclick = (ev) => {
+    const b = ev.target.closest('[data-act]');
+    if (!b) return;
+    menu.hidden = true;
+    profileAction(b.dataset.act);
+  };
+  document.addEventListener('click', () => { menu.hidden = true; });
+
+  $('#issueFilters').onclick = (ev) => {
+    const b = ev.target.closest('[data-sev]');
+    if (!b) return;
+    S.issueSev = b.dataset.sev;
+    $$('#issueFilters .chip').forEach((c) => c.classList.toggle('active', c === b));
+    renderIssues();
+  };
+  $('#issuesList').onclick = (ev) => {
+    const f = ev.target.closest('[data-fix]');
+    if (f) { applyFix(S.analysis.issues[Number(f.dataset.fix)].fix); return; }
+    const s = ev.target.closest('[data-show]');
+    if (s) {
+      showView('mods');
+      openDetail(keyOf(s.dataset.show));
+      const i = S.entries.findIndex((e) => keyOf(e.pack) === keyOf(s.dataset.show));
+      const tr = $(`#modsBody tr[data-i="${i}"]`);
+      if (tr) tr.scrollIntoView({ block: 'center' });
+    }
+  };
+  $('#conflictFilters').onclick = (ev) => {
+    const b = ev.target.closest('[data-kind]');
+    if (!b) return;
+    S.conflictKind = b.dataset.kind;
+    $$('#conflictFilters .chip').forEach((c) => c.classList.toggle('active', c === b));
+    renderConflicts();
+  };
+  $('#conflictSearch').oninput = (ev) => { S.conflictSearch = ev.target.value; renderConflicts(); };
+
+  document.addEventListener('keydown', (ev) => {
+    const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === 's') { ev.preventDefault(); if (isDirty()) saveProfile(); }
+    else if ((ev.ctrlKey || ev.metaKey) && ev.key === 'z' && !typing) { ev.preventDefault(); undo(); }
+    else if ((ev.ctrlKey || ev.metaKey) && ev.key === 'f') { ev.preventDefault(); showView('mods'); $('#search').focus(); }
+    else if (ev.key === 'F5') { ev.preventDefault(); rescan(); }
+    else if (!typing && S.view === 'mods' && S.selected && S.viewSort === 'order' && ev.altKey && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
+      ev.preventDefault();
+      const i = S.entries.findIndex((e) => keyOf(e.pack) === S.selected);
+      const j = ev.key === 'ArrowUp' ? i - 1 : i + 1;
+      if (j >= 0 && j < S.entries.length) change(() => { [S.entries[i], S.entries[j]] = [S.entries[j], S.entries[i]]; });
+    } else if (!typing && S.view === 'mods' && S.selected && ev.key === ' ') {
+      ev.preventDefault();
+      const i = S.entries.findIndex((e) => keyOf(e.pack) === S.selected);
+      change(() => { S.entries[i].enabled = !S.entries[i].enabled; });
+    }
+  });
+}
+
+function undo() {
+  const prev = S.undo.pop();
+  if (!prev) return;
+  S.entries = JSON.parse(prev);
+  renderAll();
+  refreshAnalysis();
+}
+
+function setShown(on) {
+  const rows = filteredRows();
+  change(() => { for (const r of rows) if (modFor(r.e)) S.entries[r.i].enabled = on; });
+  toast(`${on ? 'Enabled' : 'Disabled'} ${rows.length} shown mod${rows.length === 1 ? '' : 's'}.`);
+}
+
+wire();
+rescan().then(() => {
+  const v = location.hash.replace('#', '');
+  if (['mods', 'issues', 'conflicts', 'settings'].includes(v)) showView(v);
+});

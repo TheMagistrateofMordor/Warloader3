@@ -1,0 +1,139 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const zlib = require('zlib');
+
+const { readPack, readEntry, parseDbHeader, dbVersions } = require('../src/core/pack');
+const { parseUsedMods, buildUsedMods, writeUsedMods } = require('../src/core/usedmods');
+const { parseVdf, get } = require('../src/core/vdf');
+const { effectiveOrder, sortSmart } = require('../src/core/sort');
+const { analyze } = require('../src/core/analysis');
+const { reconcile } = require('../src/core/profiles');
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'warloader3-test-'));
+
+/** Build a PFH5 pack: files = [{ name, data: Buffer, compress? }] */
+function makePack(file, { type = 3, deps = [], files = [] }) {
+  const flags = type | 0x40; // with index timestamps
+  const depBuf = Buffer.concat(deps.map((d) => Buffer.from(d + '\0')));
+  const datas = files.map((f) => {
+    if (!f.compress) return f.data;
+    const z = zlib.zstdCompressSync(f.data);
+    const head = Buffer.alloc(4);
+    head.writeUInt32LE(f.data.length);
+    return Buffer.concat([head, z]);
+  });
+  const idx = Buffer.concat(files.map((f, i) => {
+    const b = Buffer.alloc(9);
+    b.writeUInt32LE(datas[i].length, 0);
+    b.writeUInt32LE(0, 4);
+    b[8] = f.compress ? 1 : 0;
+    return Buffer.concat([b, Buffer.from(f.name + '\0')]);
+  }));
+  const h = Buffer.alloc(28);
+  h.write('PFH5', 0, 'latin1');
+  h.writeUInt32LE(flags, 4);
+  h.writeUInt32LE(deps.length, 8);
+  h.writeUInt32LE(depBuf.length, 12);
+  h.writeUInt32LE(files.length, 16);
+  h.writeUInt32LE(idx.length, 20);
+  h.writeUInt32LE(1700000000, 24);
+  fs.writeFileSync(file, Buffer.concat([h, depBuf, idx, ...datas]));
+  return file;
+}
+
+function dbTable(version, guid = '0123abcd-0000-1111-2222-333344445555') {
+  const parts = [];
+  const g = Buffer.from(guid, 'utf16le');
+  const gh = Buffer.alloc(6);
+  Buffer.from([0xfd, 0xfe, 0xfc, 0xff]).copy(gh);
+  gh.writeUInt16LE(guid.length, 4);
+  parts.push(gh, g);
+  if (version) {
+    const v = Buffer.alloc(8);
+    Buffer.from([0xfc, 0xfd, 0xfe, 0xff]).copy(v);
+    v.writeUInt32LE(version, 4);
+    parts.push(v);
+  }
+  parts.push(Buffer.from([1, 0, 0, 0, 0]));
+  return Buffer.concat(parts);
+}
+
+test('reads PFH5 header, dependencies, index and DB versions (plain and zstd)', () => {
+  const p = makePack(path.join(tmp, 'a.pack'), {
+    deps: ['base.pack'],
+    files: [
+      { name: 'db/units_tables/my_units', data: dbTable(7) },
+      { name: 'db/old_tables/x', data: dbTable(0) },
+      { name: 'script/campaign/mod/a.lua', data: Buffer.from('print(1)'), compress: true },
+    ],
+  });
+  const pack = readPack(p);
+  assert.equal(pack.type, 'mod');
+  assert.deepEqual(pack.dependencies, ['base.pack']);
+  assert.equal(pack.files.length, 3);
+  assert.equal(readEntry(p, pack.files[2]).toString(), 'print(1)');
+  assert.deepEqual(Object.fromEntries(dbVersions(pack)), { units_tables: 7, old_tables: 0 });
+  assert.deepEqual(parseDbHeader(dbTable(12)), { guid: '0123abcd-0000-1111-2222-333344445555', version: 12 });
+});
+
+test('used_mods.txt round trip, CRLF, backup', () => {
+  const content = buildUsedMods([
+    { pack: 'a.pack', gameDir: 'S:/steamapps/workshop/content/1142710/1' },
+    { pack: 'b.pack', gameDir: null },
+  ]);
+  assert.equal(content, 'add_working_directory "S:/steamapps/workshop/content/1142710/1";\r\nmod "a.pack";\r\nmod "b.pack";\r\n');
+  assert.deepEqual(parseUsedMods(content), { workingDirs: ['S:/steamapps/workshop/content/1142710/1'], mods: ['a.pack', 'b.pack'] });
+  assert.deepEqual(parseUsedMods('mod "x.pack";mod "y.pack"').mods, ['x.pack', 'y.pack']);
+  const f = path.join(tmp, 'used_mods.txt');
+  fs.writeFileSync(f, 'old');
+  const r = writeUsedMods(f, content, { backupDir: path.join(tmp, 'bk') });
+  assert.equal(fs.readFileSync(f, 'utf8'), content);
+  assert.equal(fs.readFileSync(r.backup, 'utf8'), 'old');
+});
+
+test('vdf parser', () => {
+  const v = parseVdf('"AppState"\n{\n\t"buildid"\t\t"27229048"\n\t"x" { "y" "1" }\n}');
+  assert.equal(get(get(v, 'appstate'), 'BuildId'), '27229048');
+  assert.equal(v.AppState.x.y, '1');
+});
+
+const mods = [
+  { key: 'base.pack', pack: 'base.pack', dependencies: [], files: ['db/a_tables/x', 'script/s.lua'], dbVersions: { a_tables: 1 }, native: [], source: 'workshop', workshopId: '1' },
+  { key: '!patch.pack', pack: '!patch.pack', dependencies: ['base.pack'], files: ['script/s.lua'], dbVersions: {}, native: [], source: 'workshop', workshopId: '2' },
+  { key: 'other.pack', pack: 'other.pack', dependencies: [], files: ['ui/x.png'], dbVersions: {}, native: [], source: 'data' },
+];
+const scan = {
+  install: { workshopDir: '/ws' },
+  mods,
+  vanilla: { packs: [{ pack: 'data.pack' }], dbVersions: { a_tables: 3 }, dbFiles: [] },
+  workshopState: { items: {} },
+  usedMods: { missingDirs: [] },
+  history: null,
+};
+
+test('effective order hoists dependencies like the game does', () => {
+  const order = [{ pack: '!patch.pack', enabled: true }, { pack: 'other.pack', enabled: true }, { pack: 'base.pack', enabled: true }];
+  assert.deepEqual(effectiveOrder(order, mods).map((e) => e.pack), ['base.pack', '!patch.pack', 'other.pack']);
+  assert.deepEqual(sortSmart(order, mods).map((e) => e.pack), ['base.pack', '!patch.pack', 'other.pack']);
+});
+
+test('analysis: missing pack, missing dependency, outdated tables, conflicts', () => {
+  const order = [{ pack: '!patch.pack', enabled: true }, { pack: 'ghost.pack', enabled: true }, { pack: 'base.pack', enabled: false }];
+  const a = analyze(scan, order, {});
+  const codes = a.issues.map((i) => i.code);
+  assert.ok(codes.includes('MISSING_PACK'));
+  assert.ok(codes.includes('MISSING_DEPENDENCY'));
+  const a2 = analyze(scan, [{ pack: '!patch.pack', enabled: true }, { pack: 'base.pack', enabled: true }], {});
+  assert.ok(a2.issues.some((i) => i.code === 'OUTDATED_TABLES' && i.mod === 'base.pack'));
+  // base is hoisted in front of the patch, so base wins the shared script
+  assert.deepEqual(a2.conflicts.map((c) => [c.winner, c.loser, c.count]), [['base.pack', '!patch.pack', 1]]);
+});
+
+test('reconcile keeps order, adds new mods disabled', () => {
+  const r = reconcile([{ pack: 'other.pack', enabled: true }, { pack: 'gone.pack', enabled: true }], mods);
+  assert.deepEqual(r.map((e) => [e.pack, e.enabled]), [['other.pack', true], ['gone.pack', true], ['!patch.pack', false], ['base.pack', false]]);
+});

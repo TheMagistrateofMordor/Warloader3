@@ -1,0 +1,396 @@
+'use strict';
+const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, Menu } = require('electron');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { Worker } = require('worker_threads');
+
+const { Store, reconcile, fromUsedMods, normalizeEntries } = require('../core/profiles');
+const { analyze } = require('../core/analysis');
+const { sortAlphabetical, sortSmart, effectiveOrder } = require('../core/sort');
+const { buildUsedMods, readUsedMods, writeUsedMods } = require('../core/usedmods');
+const { WorkshopCache, CATEGORIES } = require('../core/workshop');
+const steam = require('../core/steam');
+const launcher = require('../core/launcher');
+
+app.setName('Warloader3');
+const CONFIG_DIR = process.env.WARLOADER_CONFIG_DIR || path.join(app.getPath('appData'), 'warloader3');
+const CACHE_DIR = path.join(process.env.XDG_CACHE_HOME || path.join(app.getPath('home'), '.cache'), 'warloader3');
+const DRY_LAUNCH = process.env.WARLOADER_DRY_LAUNCH === '1';
+
+const store = new Store(CONFIG_DIR);
+const workshop = new WorkshopCache(path.join(CACHE_DIR, 'workshop.json'));
+let scanResult = null;
+let win = null;
+
+function overrides() {
+  const s = store.settings;
+  return {
+    gameDir: s.gameDir || undefined,
+    steamRoot: s.steamRoot || undefined,
+    usedModsPath: process.env.WARLOADER_USED_MODS || undefined,
+  };
+}
+
+function runScan() {
+  return new Promise((resolve, reject) => {
+    const w = new Worker(path.join(__dirname, 'scan-worker.js'), {
+      workerData: { overrides: overrides(), cacheFile: path.join(CACHE_DIR, 'packs.json') },
+    });
+    w.on('message', (m) => {
+      if (m.type === 'progress' && win) win.webContents.send('scan:progress', m);
+      else if (m.type === 'done') resolve(m.result);
+      else if (m.type === 'error') reject(new Error(m.message));
+    });
+    w.on('error', reject);
+  });
+}
+
+function categoriesFor(m) {
+  const meta = store.state.modMeta[m.key] || {};
+  if (meta.categories && meta.categories.length) return { categories: meta.categories, categorySource: 'custom' };
+  const d = m.workshopId && workshop.items[m.workshopId];
+  if (d && d.tags && d.tags.length) return { categories: d.tags, categorySource: 'workshop' };
+  return { categories: m.inferred || [], categorySource: 'inferred' };
+}
+
+/** What the renderer needs about each mod (no file lists). */
+function slimMods() {
+  const ws = (scanResult && scanResult.workshopState) || { items: {} };
+  return scanResult.mods.map((m) => {
+    const d = (m.workshopId && workshop.items[m.workshopId]) || null;
+    const acf = (m.workshopId && ws.items[m.workshopId]) || null;
+    return {
+      key: m.key,
+      pack: m.pack,
+      source: m.source,
+      workshopId: m.workshopId,
+      dir: m.dir,
+      path: m.path,
+      preview: m.preview,
+      previewUrl: d && d.previewUrl,
+      title: (d && d.title) || null,
+      description: (d && d.description) || '',
+      subscriptions: (d && d.subscriptions) || 0,
+      type: m.type,
+      error: m.error || null,
+      packSize: m.packSize || 0,
+      dirSize: m.dirSize,
+      acfSize: acf ? acf.size : null,
+      timeUpdated: (acf && acf.timeUpdated) || (d && d.timeUpdated) || (m.mtime ? Math.round(m.mtime / 1000) : null),
+      dependencies: m.dependencies || [],
+      fileCount: m.fileCount || 0,
+      dbTables: Object.keys(m.dbVersions || {}).length,
+      native: m.native || [],
+      note: (store.state.modMeta[m.key] || {}).note || '',
+      ...categoriesFor(m),
+    };
+  });
+}
+
+function ensureProfile() {
+  if (!scanResult || !scanResult.install.gameDir) return;
+  if (!store.profileNames().length) {
+    // First run: import the current used_mods.txt so nothing the user set up is lost.
+    const ws = workshopDirMap(scanResult.usedMods);
+    store.upsertProfile('Imported', fromUsedMods(scanResult.usedMods, scanResult.mods, ws), { source: 'used_mods.txt' });
+    store.setActive('Imported');
+  }
+  if (!store.active()) store.setActive(store.profileNames()[0]);
+}
+
+/** Map pack name -> workshop id using the working directories of a used_mods.txt. */
+function workshopDirMap(used) {
+  const out = {};
+  if (!scanResult) return out;
+  const ids = new Set(used.workingDirs.map((d) => (/(\d+)\/?$/.exec(d) || [])[1]).filter(Boolean));
+  for (const m of scanResult.mods) if (m.pack && m.workshopId && ids.has(m.workshopId)) out[m.key] = m.workshopId;
+  return out;
+}
+
+function profileView(name) {
+  const p = store.state.profiles[name];
+  if (!p) return null;
+  const entries = scanResult ? reconcile(p.entries, scanResult.mods) : p.entries;
+  return { name, entries, knownGood: p.knownGood || null, updatedAt: p.updatedAt, createdAt: p.createdAt };
+}
+
+function stateView() {
+  const install = scanResult ? scanResult.install : null;
+  return {
+    platform: process.platform,
+    settings: store.settings,
+    profiles: store.profileNames(),
+    active: store.state.activeProfile ? profileView(store.state.activeProfile) : null,
+    categories: CATEGORIES,
+    install,
+    game: scanResult && scanResult.game,
+    usedMods: scanResult && { path: install && install.usedModsPath, exists: scanResult.usedMods.exists, count: scanResult.usedMods.mods.length },
+    modifiedLog: scanResult && scanResult.modifiedLog && { time: scanResult.modifiedLog.time, count: scanResult.modifiedLog.loaded.length },
+    history: scanResult && scanResult.history,
+    workshopFetchedAt: workshop.data.fetchedAt,
+    mods: scanResult ? slimMods() : [],
+    scanMs: scanResult && scanResult.scanMs,
+    vanilla: scanResult && { packs: scanResult.vanilla.packs.length, tables: Object.keys(scanResult.vanilla.dbVersions).length },
+    configDir: CONFIG_DIR,
+    backupDir: path.join(CONFIG_DIR, 'backups'),
+    dryLaunch: DRY_LAUNCH,
+    steamLaunchOption: launcher.STEAM_LAUNCH_OPTION,
+    version: app.getVersion(),
+  };
+}
+
+function doAnalyze(entries, profileName) {
+  const p = profileName && store.state.profiles[profileName];
+  const a = analyze(scanResult, normalizeEntries(entries), { knownGood: p && p.knownGood, workshop: workshop.items });
+  const eff = effectiveOrder(normalizeEntries(entries), scanResult.mods).map((e) => e.pack);
+  return { ...a, effectiveOrder: eff };
+}
+
+function usedModsFor(entries) {
+  const install = scanResult.install;
+  const byKey = new Map(scanResult.mods.filter((m) => m.pack).map((m) => [m.key, m]));
+  const lines = [];
+  const skipped = [];
+  for (const e of normalizeEntries(entries)) {
+    if (!e.enabled) continue;
+    const m = byKey.get(e.pack.toLowerCase());
+    if (!m || m.error) {
+      skipped.push(e.pack); // a listed pack that is missing makes the game crash at start-up
+      continue;
+    }
+    lines.push({ pack: m.pack, gameDir: m.source === 'workshop' ? steam.toGamePath(m.dir, install) : null });
+  }
+  return { content: buildUsedMods(lines), skipped, count: lines.length };
+}
+
+function hash(s) {
+  return crypto.createHash('sha256').update(s).digest('hex');
+}
+
+function previewUsedMods(entries) {
+  const install = scanResult.install;
+  const { content, skipped, count } = usedModsFor(entries);
+  let current = null;
+  try {
+    current = fs.readFileSync(install.usedModsPath, 'utf8');
+  } catch { /* none yet */ }
+  const cur = current ? readUsedMods(install.usedModsPath).mods : [];
+  const next = content.split('\r\n').map((l) => (/^mod "(.*)";$/.exec(l) || [])[1]).filter(Boolean);
+  const curSet = new Set(cur.map((x) => x.toLowerCase()));
+  const nextSet = new Set(next.map((x) => x.toLowerCase()));
+  const lastWritten = store.state.lastWrittenHash || null;
+  return {
+    path: install.usedModsPath,
+    content,
+    count,
+    skipped,
+    unchanged: current === content,
+    added: next.filter((x) => !curSet.has(x.toLowerCase())),
+    removed: cur.filter((x) => !nextSet.has(x.toLowerCase())),
+    orderChanged: cur.join('\n').toLowerCase() !== next.join('\n').toLowerCase(),
+    // Changed by something else (CA's launcher, another manager, a text editor) since we last wrote it.
+    externalChange: !!current && !!lastWritten && hash(current) !== lastWritten,
+    firstWrite: !lastWritten,
+  };
+}
+
+function doWrite(entries) {
+  const install = scanResult.install;
+  const { content, skipped, count } = usedModsFor(entries);
+  const res = writeUsedMods(install.usedModsPath, content, { backupDir: path.join(CONFIG_DIR, 'backups') });
+  store.state.lastWrittenHash = hash(content);
+  store.save();
+  return { ...res, skipped, count };
+}
+
+function wrap(fn) {
+  return async (_e, ...args) => {
+    try {
+      return { ok: true, value: await fn(...args) };
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err) };
+    }
+  };
+}
+
+function registerIpc() {
+  const h = (ch, fn) => ipcMain.handle(ch, wrap(fn));
+  h('state:get', () => stateView());
+  h('scan:run', async ({ workshop: fetchWs = true, forceWorkshop = false } = {}) => {
+    scanResult = await runScan();
+    ensureProfile();
+    let workshopError = null;
+    if (fetchWs && store.settings.checkWorkshop) {
+      const ids = [...new Set(scanResult.mods.map((m) => m.workshopId).filter(Boolean))];
+      try {
+        await workshop.refresh(ids, { force: forceWorkshop });
+      } catch (err) {
+        workshopError = String(err.message || err);
+      }
+    }
+    return { ...stateView(), workshopError };
+  });
+  h('workshop:refresh', async () => {
+    const ids = [...new Set(scanResult.mods.map((m) => m.workshopId).filter(Boolean))];
+    await workshop.refresh(ids, { force: true });
+    return stateView();
+  });
+  h('analyze', (entries, name) => doAnalyze(entries, name));
+  h('sort', (entries, mode) => {
+    const list = normalizeEntries(entries);
+    return mode === 'alpha' ? sortAlphabetical(list) : sortSmart(list, scanResult.mods);
+  });
+  h('profile:save', (name, entries) => {
+    store.upsertProfile(name, entries);
+    return profileView(name);
+  });
+  h('profile:create', (name, mode, entries) => {
+    if (store.state.profiles[name]) throw new Error(`A profile named ${name} already exists`);
+    let list = [];
+    if (mode === 'copy') list = entries || [];
+    else if (mode === 'usedmods') list = fromUsedMods(scanResult.usedMods, scanResult.mods, workshopDirMap(scanResult.usedMods));
+    else list = reconcile([], scanResult.mods);
+    store.upsertProfile(name, list);
+    store.setActive(name);
+    return stateView();
+  });
+  h('profile:delete', (name) => {
+    store.remove(name);
+    ensureProfile();
+    return stateView();
+  });
+  h('profile:rename', (from, to) => {
+    store.rename(from, to);
+    return stateView();
+  });
+  h('profile:activate', (name) => {
+    store.setActive(name);
+    return stateView();
+  });
+  h('profile:knownGood', (name, entries) => {
+    store.upsertProfile(name, entries);
+    const ws = scanResult.workshopState.items;
+    const mods = {};
+    for (const m of scanResult.mods) if (m.pack) mods[m.key] = { timeUpdated: (m.workshopId && ws[m.workshopId] && ws[m.workshopId].timeUpdated) || null, packSize: m.packSize };
+    store.setKnownGood(name, { time: Date.now(), mods });
+    return profileView(name);
+  });
+  h('profile:clearKnownGood', (name) => {
+    store.setKnownGood(name, null);
+    return profileView(name);
+  });
+  h('profile:export', async (name, entries) => {
+    const r = await dialog.showSaveDialog(win, { title: 'Export profile', defaultPath: `${name}.warloader3.json`, filters: [{ name: 'Warloader3 profile', extensions: ['json'] }] });
+    if (r.canceled || !r.filePath) return null;
+    const data = { format: 'warloader3-profile', version: 1, name, exportedAt: new Date().toISOString(), entries: normalizeEntries(entries) };
+    fs.writeFileSync(r.filePath, JSON.stringify(data, null, 2));
+    return r.filePath;
+  });
+  h('profile:import', async () => {
+    const r = await dialog.showOpenDialog(win, {
+      title: 'Import profile or mod list',
+      properties: ['openFile'],
+      filters: [{ name: 'Profile or used_mods.txt', extensions: ['json', 'txt'] }],
+    });
+    if (r.canceled || !r.filePaths.length) return null;
+    const file = r.filePaths[0];
+    const text = fs.readFileSync(file, 'utf8');
+    let name;
+    let entries;
+    if (/\.json$/i.test(file)) {
+      const d = JSON.parse(text);
+      if (d.format !== 'warloader3-profile' || !Array.isArray(d.entries)) throw new Error('Not a Warloader3 profile file');
+      name = d.name || path.basename(file, '.json');
+      entries = d.entries;
+    } else {
+      const used = require('../core/usedmods').parseUsedMods(text);
+      name = path.basename(file, '.txt');
+      entries = fromUsedMods(used, scanResult.mods, workshopDirMap(used));
+    }
+    let unique = name;
+    for (let i = 2; store.state.profiles[unique]; i++) unique = `${name} (${i})`;
+    store.upsertProfile(unique, reconcile(entries, scanResult.mods));
+    store.setActive(unique);
+    return stateView();
+  });
+  h('usedmods:preview', (entries) => previewUsedMods(entries));
+  h('usedmods:write', (name, entries) => {
+    if (name) store.upsertProfile(name, entries);
+    return doWrite(entries);
+  });
+  h('launch:info', () => {
+    const method = store.settings.launchMethod;
+    let planned = null;
+    let error = null;
+    try {
+      const p = launcher.plan(scanResult.install, method);
+      planned = { method: p.method, cmd: p.cmd, args: p.args, cwd: p.cwd, notes: p.notes };
+    } catch (err) {
+      error = String(err.message || err);
+    }
+    return { method, planned, error, steamRunning: launcher.steamRunning(), gameRunning: launcher.gameRunning() };
+  });
+  h('game:launch', async (name, entries) => {
+    if (!DRY_LAUNCH && launcher.gameRunning()) throw new Error('Warhammer III is already running.');
+    if (name) store.upsertProfile(name, entries);
+    const written = doWrite(entries);
+    const res = await launcher.launch(scanResult.install, store.settings.launchMethod, {
+      logFile: path.join(CONFIG_DIR, 'logs', 'last-launch.log'),
+      dryRun: DRY_LAUNCH,
+    });
+    store.state.lastLaunch = { time: Date.now(), profile: name, method: res.method };
+    store.save();
+    return { written, launch: res };
+  });
+  h('settings:set', (patch) => store.setSettings(patch));
+  h('modmeta:set', (key, patch) => {
+    store.setModMeta(key, patch);
+    return slimMods().find((m) => m.key === key) || null;
+  });
+  h('shell:openPath', (p) => {
+    if (typeof p !== 'string' || !path.isAbsolute(p)) throw new Error('Invalid path');
+    return shell.openPath(p);
+  });
+  h('shell:workshop', (id) => {
+    if (!/^\d+$/.test(String(id))) throw new Error('Invalid workshop id');
+    return shell.openExternal(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`);
+  });
+  h('clipboard:write', (text) => clipboard.writeText(String(text)));
+}
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1480,
+    height: 920,
+    minWidth: 1100,
+    minHeight: 680,
+    backgroundColor: '#07110d',
+    title: 'Warloader3',
+    icon: path.join(__dirname, '..', '..', 'assets', 'icon.png'),
+    autoHideMenuBar: true,
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
+  });
+  win.loadFile(path.join(__dirname, '..', 'ui', 'index.html'), { hash: process.env.WARLOADER_VIEW || '' });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https:\/\/steamcommunity\.com\//.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  win.webContents.on('will-navigate', (e) => e.preventDefault());
+}
+
+app.whenReady().then(() => {
+  Menu.setApplicationMenu(null);
+  registerIpc();
+  createWindow();
+  if (process.env.WARLOADER_SCREENSHOT) {
+    // Development aid: save a screenshot once the UI has settled, then quit.
+    setTimeout(async () => {
+      const img = await win.webContents.capturePage();
+      fs.writeFileSync(process.env.WARLOADER_SCREENSHOT, img.toPNG());
+      app.quit();
+    }, Number(process.env.WARLOADER_SCREENSHOT_DELAY || 6000));
+  }
+});
+
+app.on('window-all-closed', () => app.quit());

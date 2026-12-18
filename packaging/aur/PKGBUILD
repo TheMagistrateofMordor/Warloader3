@@ -1,0 +1,31 @@
+# Maintainer: TheMagistrateofMordor
+pkgname=warloader3
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Mod manager for Total War: WARHAMMER III (Steam + Proton): profiles, load order, compatibility checks'
+arch=('any')
+url='https://github.com/TheMagistrateofMordor/Warloader3'
+license=('MIT')
+depends=('electron')
+optdepends=('steam: to run the game')
+makedepends=('git')
+checkdepends=('nodejs')
+source=("$pkgname::git+$url.git#tag=v$pkgver")
+sha256sums=('SKIP')
+
+check() {
+  cd "$pkgname"
+  node --test test/
+}
+
+package() {
+  cd "$pkgname"
+  install -d "$pkgdir/usr/lib/$pkgname"
+  cp -r src assets package.json "$pkgdir/usr/lib/$pkgname/"
+  install -Dm755 packaging/warloader3.sh "$pkgdir/usr/bin/warloader3"
+  install -Dm644 packaging/warloader3.desktop "$pkgdir/usr/share/applications/warloader3.desktop"
+  install -Dm644 assets/icon.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/warloader3.png"
+  install -Dm644 assets/icon-256.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/warloader3.png"
+  install -Dm644 assets/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/warloader3.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -1,0 +1,33 @@
+{
+  "name": "warloader3",
+  "productName": "Warloader3",
+  "version": "0.1.0",
+  "description": "Mod manager for Total War: WARHAMMER III with profiles, load order and compatibility checks. Linux (Steam + Proton) first, Windows too.",
+  "main": "src/main/main.js",
+  "license": "MIT",
+  "author": "TheMagistrateofMordor",
+  "homepage": "https://github.com/TheMagistrateofMordor/Warloader3",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TheMagistrateofMordor/Warloader3.git"
+  },
+  "keywords": ["total-war", "warhammer-3", "mod-manager", "proton", "linux"],
+  "scripts": {
+    "start": "electron .",
+    "scan": "node scripts/scan.js",
+    "test": "node --test test/",
+    "dist": "electron-builder --linux AppImage tar.gz",
+    "dist:win": "electron-builder --win nsis portable"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "io.github.themagistrateofmordor.warloader3",
+    "productName": "Warloader3",
+    "files": ["src/**/*", "assets/**/*", "package.json", "LICENSE"],
+    "linux": { "category": "Game", "icon": "assets/icon.png", "target": ["AppImage", "tar.gz"] },
+    "win": { "icon": "assets/icon.png", "target": ["nsis", "portable"] }
+  }
+}
