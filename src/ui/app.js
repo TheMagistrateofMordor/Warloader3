@@ -126,6 +126,48 @@ function applyState(st, { keepEntries = false } = {}) {
   refreshAnalysis();
   renderAutoSort();
   if (!keepEntries && S.autoSort) resort({ quiet: true });
+  refreshUpdates();
+}
+
+// ---------- update watch ----------
+async function refreshUpdates() {
+  if (!S.state || !S.state.ready) { S.updates = null; renderUpdates(); return; }
+  try {
+    const u = await api(wl.updatesGet, S.entries);
+    S.updates = { ...u, keys: new Set(u.updated.map((x) => x.key)) };
+  } catch {
+    S.updates = null;
+  }
+  renderUpdates();
+}
+
+function renderUpdates() {
+  const el = $('#updatesBanner');
+  if (!el) return;
+  const u = S.updates;
+  const list = u ? u.enabledUpdated : [];
+  $('#continueBtn').disabled = !(S.state && S.state.ready);
+  if (!u || !list.length || u.dismissed) { el.innerHTML = ''; return; }
+  const names = list.slice(0, 6).map((x) => esc(x.title || x.pack)).join(' · ');
+  el.innerHTML = `<div class="updates">
+    <b>${list.length} enabled mod${list.length > 1 ? 's were' : ' was'} updated</b> since you last played (${esc(fmtTime(u.since))}).
+    <div class="names">${names}${list.length > 6 ? ` and ${list.length - 6} more` : ''}</div>
+    <div class="row">
+      <button class="btn outline sm" id="upShow">Show them</button>
+      <button class="btn ghost sm" id="upPreflight" title="Start the game until the main menu with this mod set, then close it">Pre-flight check</button>
+      <button class="btn ghost sm" id="upHunt" title="Crash bisect that only suspects the updated mods">Crash hunt among these</button>
+      <button class="btn ghost sm" id="upDismiss">Dismiss</button>
+    </div></div>`;
+  $('#upShow').onclick = () => {
+    S.status = 'sinceplay';
+    $$('#statusFilters .chip').forEach((c) => c.classList.toggle('active', c.dataset.status === 'sinceplay'));
+    renderMods();
+  };
+  $('#upPreflight').onclick = () => preflight();
+  $('#upHunt').onclick = () => { S.huntFocus = true; showView('crash'); };
+  $('#upDismiss').onclick = async () => {
+    try { await api(wl.updatesDismiss, S.entries); u.dismissed = true; renderUpdates(); } catch (e) { fail(e); }
+  };
 }
 
 let analyzeTimer = null;
@@ -290,7 +332,7 @@ function renderTopStatus() {
   const c = (S.analysis && S.analysis.counts) || { error: 0, warn: 0, info: 0 };
   const g = st.game || {};
   $('#topStatus').innerHTML = `
-    <div class="stat"><span class="eyebrow">Game</span><b>${esc(g.version || '?')} <span class="muted">· build ${esc(g.buildId || '?')}</span></b></div>
+    <div class="stat"><span class="eyebrow">Game</span><b>${esc(g.version || '?')} <span class="muted build">· build ${esc(g.buildId || '?')}</span></b></div>
     <div class="stat"><span class="eyebrow">Enabled</span><b>${enabled} <span class="muted">/ ${S.entries.length}</span></b></div>
     <div class="stat"><span class="eyebrow">Errors</span><b class="${c.error ? 'err' : ''}">${c.error}</b></div>
     <div class="stat"><span class="eyebrow">Warnings</span><b class="${c.warn ? 'warn' : ''}">${c.warn}</b></div>`;
@@ -339,6 +381,7 @@ function filteredRows() {
     if (S.status === 'problems' && !perMod[keyOf(e.pack)] && m) return false;
     if (S.status === 'new' && !e.isNew) return false;
     if (S.status === 'recent' && !(m && m.timeUpdated > weekAgo)) return false;
+    if (S.status === 'sinceplay' && !(S.updates && S.updates.keys.has(keyOf(e.pack)))) return false;
     if (S.cats.size) {
       const cs = (m && m.categories) || [];
       if (!(cs.length ? cs.some((c) => S.cats.has(c)) : S.cats.has('—'))) return false;
@@ -875,7 +918,7 @@ async function renderHistory() {
   const newest = sv.saves.slice(0, 5);
   $('#savesBody').innerHTML = `
     <div class="row" style="margin-bottom:12px"><button class="btn outline sm" id="svNow">Back up the newest saves now</button><button class="btn ghost sm" id="svOpen">Open save folder</button><button class="btn ghost sm" id="svOpenB">Open backups</button></div>
-    <div class="saveset"><p class="eyebrow">Newest saves</p><div class="files">${newest.map((f) => `<div><span>${esc(f.file)}${f.session ? `<br><span class="muted">played with ${f.session.bisect ? 'a crash-bisect test set' : `profile <b>${esc(f.session.profile || '?')}</b>`} · ${f.session.count} mods · started ${esc(fmtTime(f.session.start))}</span>` : ''}</span><span class="muted" style="text-align:right">${esc(fmtAgo(f.mtime))} · ${fmtBytes(f.size)}${f.session ? `<br><button class="btn ghost sm" data-sesprof="${f.session.id}" title="Make a profile with exactly the mods of that session">Profile from this save's mods</button>` : ''}</span></div>`).join('') || '<span class="muted">none</span>'}</div>
+    <div class="saveset"><p class="eyebrow">Newest saves</p><div class="files">${newest.map((f) => `<div><span>${esc(f.file)}${f.session ? `<br><span class="muted">played with ${f.session.bisect ? 'a crash-bisect test set' : f.session.preflight ? 'a pre-flight check' : `profile <b>${esc(f.session.profile || '?')}</b>`} · ${f.session.count} mods · started ${esc(fmtTime(f.session.start))}</span>` : ''}</span><span class="muted" style="text-align:right">${esc(fmtAgo(f.mtime))} · ${fmtBytes(f.size)}<br><button class="btn ghost sm" data-continue="${esc(f.file)}" title="Start the game straight into this save">Continue this save</button>${f.session ? `<button class="btn ghost sm" data-sesprof="${f.session.id}" title="Make a profile with exactly the mods of that session">Profile from these mods</button>` : ''}</span></div>`).join('') || '<span class="muted">none</span>'}</div>
     <p class="muted" style="margin-top:8px;font-size:12px">Saves made in a game started from Warloader3 show the mod set they were played with.</p></div>
     ${sv.backups.map((b) => `<div class="saveset">
       <p class="eyebrow">Backup · ${esc(fmtTime(b.time))} · ${esc(b.reason || '')}${b.profile ? ` · profile ${esc(b.profile)}` : ''} · ${fmtBytes(b.bytes)}</p>
@@ -896,6 +939,7 @@ async function renderHistory() {
       showView('mods');
     } catch (e) { fail(e); }
   }));
+  $$('[data-continue]').forEach((b) => (b.onclick = () => continueCampaign(b.dataset.continue)));
   $('#svOpen').onclick = () => api(wl.openPath, sv.dir).catch(fail);
   $('#svOpenB').onclick = () => api(wl.openPath, sv.backupDir).catch(fail);
   $$('[data-restore]').forEach((b) => (b.onclick = async () => {
@@ -908,7 +952,7 @@ async function renderHistory() {
 }
 
 // ---------- launch / write ----------
-async function confirmWrite(preview, launching) {
+async function confirmWrite(preview, launching, pf = null) {
   const parts = [];
   parts.push(`<p>${launching ? 'Warloader3 writes the mod list and starts the game.' : 'Warloader3 writes the mod list.'} <span class="mono">${esc(preview.path)}</span> gets <b>${preview.count}</b> mods. The previous file is backed up first.</p>`);
   if (preview.skipped.length) {
@@ -921,32 +965,116 @@ async function confirmWrite(preview, launching) {
   else if (preview.orderChanged) parts.push('<p class="muted">Same mods, new load order.</p>');
   const errors = (S.analysis && S.analysis.counts.error) || 0;
   if (errors) parts.push(`<p style="color:var(--err)">${errors} error${errors > 1 ? 's' : ''} in the Issues list. The game may crash.</p>`);
+  if (launching) parts.push(preflightLine(pf));
   return dialog({
     title: launching ? 'Launch Warhammer <span class="serif">III</span>' : 'Write <span class="serif">used_mods.txt</span>',
     body: parts.join(''),
     buttons: [
       { label: 'Cancel', value: null },
-      ...(launching ? [{ label: 'Only write the file', kind: 'outline', value: 'write' }] : []),
+      ...(launching ? [{ label: 'Only write the file', kind: 'ghost', value: 'write' }] : []),
+      ...(launching && !(pf && pf.current && pf.state === 'passed') ? [{ label: 'Pre-flight check', kind: 'outline', value: 'preflight' }] : []),
       { label: launching ? 'Write &amp; launch <span class="arrow">↗</span>' : 'Write file', kind: 'primary', value: launching ? 'launch' : 'write' },
     ],
   });
 }
 
+function preflightLine(pf) {
+  if (!pf || !pf.current) return '<p class="muted">This mod set has not had a <b>pre-flight check</b> yet: a short start until the main menu, closed again by Warloader3, to catch start-up crashes before you load a campaign.</p>';
+  if (pf.state === 'unsure') return `<p><span class="pf">Pre-flight unclear</span><span class="muted">${esc(fmtAgo(pf.time))}: ${esc(pf.how)}.</span></p>`;
+  return pf.state === 'passed'
+    ? `<p><span class="pf passed">Pre-flight passed</span><span class="muted">${esc(fmtAgo(pf.time))}: ${esc(pf.how)}.</span></p>`
+    : `<p><span class="pf failed">Pre-flight failed</span><span class="muted">${esc(fmtAgo(pf.time))}: ${esc(pf.how)}${pf.crash ? `, ${esc(pf.crash.kind || '')}` : ''}.</span></p>`;
+}
+
+function launchToast(r, what = '') {
+  const l = r.launch;
+  const extra = [
+    l.savesBackup ? `${l.savesBackup.files} save${l.savesBackup.files > 1 ? 's' : ''} backed up first.` : '',
+    l.steamStarted ? 'Steam was started for it.' : '',
+  ].filter(Boolean).join(' ');
+  toast(l.dryRun
+    ? `Dry run: would start <span class="mono">${esc([l.cmd, ...l.args].join(' '))}</span> ${extra}`
+    : `Starting Warhammer III${what} with <b>${r.written.count}</b> mods. ${extra} ${l.notes.map(esc).join(' ')}`);
+}
+
+/** Pre-flight check: start the game with this mod set until the main menu, then close it again. */
+async function preflight() {
+  try {
+    if (!(await bisectGuard())) return;
+    const name = S.state.active && S.state.active.name;
+    await api(wl.saveProfile, name, S.entries, { autoSort: S.autoSort });
+    S.state.active.autoSort = S.autoSort;
+    const r = await api(wl.preflight, name, S.entries);
+    markSaved();
+    noteWritten(r.written);
+    if (r.launch.dryRun && !r.launch.pid) return launchToast(r, ' for a pre-flight check');
+    toast(`Pre-flight check: starting Warhammer III with <b>${r.written.count}</b> mods. Warloader3 closes it again once the main menu is up; you do not need to do anything.`);
+  } catch (e) { fail(e); }
+}
+
+async function bisectGuard() {
+  const b = S.state.bisect;
+  if (!b || b.phase === 'done') return true;
+  const go = await dialog({
+    title: 'Crash bisect <span class="serif">running</span>',
+    body: '<p>A crash bisect is in progress. A normal launch writes your full profile to used_mods.txt. Use <b>Launch test</b> on the Crash hunt page to continue the bisect.</p>',
+    buttons: [{ label: 'Cancel', value: null }, { label: 'Go to Crash hunt', kind: 'outline', value: 'hunt' }, { label: 'Launch normally', kind: 'primary', value: 'go' }],
+  });
+  if (go === 'hunt') showView('crash');
+  return go === 'go';
+}
+
+/** Continue campaign: start straight into a save (the newest unless `file` is given). */
+async function continueCampaign(file = null) {
+  try {
+    const info = await api(wl.continueInfo, S.entries, file);
+    if (!info) { toast('No campaign saves found.', 'error'); return; }
+    const d = info.diff;
+    const fromTest = info.session && info.session.test;
+    const risky = fromTest || (d && (d.added.length || d.removed.length));
+    const parts = [`<p>Load <span class="mono">${esc(info.save.file)}</span><br><span class="muted">saved ${esc(fmtAgo(info.save.mtime))} · ${fmtBytes(info.save.size)}</span></p>`];
+    if (!info.session) parts.push('<p class="muted">This save was not made in a game started from Warloader3, so the mods it was played with are not known.</p>');
+    else if (fromTest) parts.push(`<div class="banner warn"><b>This save was made during a ${fromTest === 'bisect' ? 'crash-bisect test' : 'pre-flight check'}</b>, with a reduced set of ${info.session.count} mods. Loading it with your full profile can fail or damage the campaign. Continue an older save from <a href="#" data-goto="history">History &amp; saves</a> instead.</div>`);
+    else if (!risky) parts.push(`<p>Played with profile <b>${esc(info.session.profile || '?')}</b> · ${info.session.count} mods: the same mods as now${d.reordered ? ', in another load order' : ''}.</p>`);
+    else {
+      const lines = [...d.removed.map((p) => `<div class="diffline rem">− ${esc(p)}</div>`), ...d.added.map((p) => `<div class="diffline add">+ ${esc(p)}</div>`)];
+      parts.push(`<div class="banner warn"><b>This save was played with other mods.</b> Profile <b>${esc(info.session.profile || '?')}</b> · ${info.session.count} mods. ${d.removed.length ? `${d.removed.length} of them are not enabled now; a campaign often cannot load without them.` : ''}${d.added.length ? ` ${d.added.length} mods are new.` : ''}</div><details><summary class="muted">Show the differences (${lines.length})</summary>${lines.join('')}</details>`);
+    }
+    parts.push(preflightLine(await api(wl.preflightStatus, S.entries).catch(() => null)));
+    const choice = await dialog({
+      title: 'Continue <span class="serif">campaign</span>',
+      body: parts.join(''),
+      buttons: [
+        { label: 'Cancel', value: null },
+        ...(risky && !fromTest ? [{ label: "Use the save's mods", kind: 'outline', value: 'switch' }] : []),
+        { label: risky ? 'Continue anyway' : 'Continue <span class="arrow">↗</span>', kind: risky ? 'danger' : 'primary', value: 'go' },
+      ],
+    });
+    if (!choice) return;
+    if (!(await bisectGuard())) return;
+    if (choice === 'switch') {
+      if (!(await guardUnsaved())) return;
+      applyState(await api(wl.sessionProfile, info.session.id));
+      toast(`Switched to profile <b>${esc(S.state.active.name)}</b> with the save's mods.`);
+    }
+    const name = S.state.active && S.state.active.name;
+    await api(wl.saveProfile, name, S.entries, { autoSort: S.autoSort });
+    S.state.active.autoSort = S.autoSort;
+    const r = await api(wl.launch, name, S.entries, { save: info.save.file });
+    markSaved();
+    noteWritten(r.written);
+    launchToast(r, ` into <span class="mono">${esc(info.save.file)}</span>`);
+  } catch (e) { fail(e); }
+}
+
 async function launch() {
   try {
-    const b = S.state.bisect;
-    if (b && b.phase !== 'done') {
-      const go = await dialog({
-        title: 'Crash bisect <span class="serif">running</span>',
-        body: '<p>A crash bisect is in progress. A normal launch writes your full profile to used_mods.txt. Use <b>Launch test</b> on the Crash hunt page to continue the bisect.</p>',
-        buttons: [{ label: 'Cancel', value: null }, { label: 'Go to Crash hunt', kind: 'outline', value: 'hunt' }, { label: 'Launch normally', kind: 'primary', value: 'go' }],
-      });
-      if (go === 'hunt') { showView('crash'); return; }
-      if (go !== 'go') return;
-    }
+    if (!(await bisectGuard())) return;
     const preview = await api(wl.previewUsedMods, S.entries);
-    const choice = await confirmWrite(preview, true);
+    const pf = await api(wl.preflightStatus, S.entries).catch(() => null);
+    const choice = await confirmWrite(preview, true, pf);
     if (!choice) return;
+    if (choice === 'preflight') return preflight();
     const name = S.state.active && S.state.active.name;
     await api(wl.saveProfile, name, S.entries, { autoSort: S.autoSort });
     S.state.active.autoSort = S.autoSort;
@@ -960,14 +1088,7 @@ async function launch() {
     const r = await api(wl.launch, name, S.entries);
     markSaved();
     noteWritten(r.written);
-    const l = r.launch;
-    const extra = [
-      l.savesBackup ? `${l.savesBackup.files} save${l.savesBackup.files > 1 ? 's' : ''} backed up first.` : '',
-      l.steamStarted ? 'Steam was started for it.' : '',
-    ].filter(Boolean).join(' ');
-    toast(l.dryRun
-      ? `Dry run: would start <span class="mono">${esc([l.cmd, ...l.args].join(' '))}</span> ${extra}`
-      : `Starting Warhammer III with <b>${r.written.count}</b> mods. ${extra} ${l.notes.map(esc).join(' ')}`);
+    launchToast(r);
   } catch (e) {
     fail(e);
   }
@@ -1034,13 +1155,25 @@ async function profileAction(act) {
       });
       if (!ok) return;
       applyState(await api(wl.deleteProfile, active));
-    } else if (act === 'export') {
-      const p = await api(wl.exportProfile, active, S.entries);
-      if (p) toast(`Exported to <span class="mono">${esc(p)}</span>`);
+    } else if (act === 'export' || act === 'exportAll') {
+      const r = await api(wl.exportProfile, active, S.entries, { all: act === 'exportAll' });
+      if (r) toast(`Exported ${act === 'exportAll' ? `${r.count} profile${r.count === 1 ? '' : 's'}` : 'the profile'} to <span class="mono">${esc(r.path)}</span>`);
     } else if (act === 'import') {
       if (!(await guardUnsaved())) return;
-      const st = await api(wl.importProfile);
-      if (st) { applyState(st); toast(`Imported as <b>${esc(st.active.name)}</b>.`); }
+      const r = await api(wl.importProfile);
+      if (!r) return;
+      applyState(r.state);
+      const missing = r.imported.flatMap((x) => x.missing.map((m) => ({ ...m, profile: x.name })));
+      const names = r.imported.map((x) => `<b>${esc(x.name)}</b>`).join(', ');
+      if (!missing.length) { toast(`Imported ${names}.`); return; }
+      const seen = new Set();
+      const uniq = missing.filter((m) => !seen.has(m.pack.toLowerCase()) && seen.add(m.pack.toLowerCase()));
+      await dialog({
+        title: 'Imported, but <span class="serif">mods are missing</span>',
+        body: `<p>Imported ${names}. ${uniq.length} enabled mod${uniq.length > 1 ? 's are' : ' is'} not installed on this PC. They stay in the profile but are left out of used_mods.txt until you subscribe to them.</p>
+          <div class="missing-list">${uniq.map((m) => `<div><span>${esc(m.title || m.pack)}${m.title ? `<br><span class="muted mono">${esc(m.pack)}</span>` : ''}</span>${m.workshopId ? `<button class="btn ghost sm" data-ws="${esc(m.workshopId)}">Workshop ↗</button>` : '<span class="muted">no Workshop id</span>'}</div>`).join('')}</div>`,
+        buttons: [{ label: 'Close', kind: 'primary', value: null }],
+      });
     }
   } catch (e) { fail(e); }
 }
@@ -1194,6 +1327,7 @@ function renderBisect() {
         <label class="check"><input type="radio" name="bmode" value="campaign"> Crash while loading or playing the campaign</label>
       </div>
       <label class="check"><input type="checkbox" id="bVanilla" checked> First check that the game works without any mods (one extra launch)</label>
+      ${S.updates && S.updates.enabledUpdated.length ? `<label class="check"><input type="checkbox" id="bFocus" ${S.huntFocus ? 'checked' : ''}> Only suspect the <b>${S.updates.enabledUpdated.length}</b> mod${S.updates.enabledUpdated.length > 1 ? 's' : ''} updated since you last played (${esc(fmtTime(S.updates.since))}). The others stay enabled in every test. Fewer launches, but if none of them is the cause the hunt ends without a culprit.</label>` : ''}
       ${startTargetPicker()}
       <div class="row"><button class="btn primary" id="bStart" ${S.state.ready && enabled > 1 ? '' : 'disabled title="Needs the game and at least two enabled mods"'}>Start crash bisect <span class="arrow">↗</span></button></div>
     </div>`;
@@ -1470,7 +1604,9 @@ async function startBisect() {
     const name = S.state.active.name;
     const mode = ($('input[name="bmode"]:checked') || {}).value || 'startup';
     const target = ($('#bTargetStart') || {}).value || null;
-    S.state.bisect = await api(wl.bisectStart, name, S.entries, { vanillaCheck: $('#bVanilla').checked, mode, target });
+    const focus = $('#bFocus') && $('#bFocus').checked ? S.updates.enabledUpdated.map((u) => u.pack) : null;
+    S.state.bisect = await api(wl.bisectStart, name, S.entries, { vanillaCheck: $('#bVanilla').checked, mode, target, focus });
+    S.huntFocus = false;
     markSaved();
     renderBisect();
     toast(`Crash bisect started with ${S.state.bisect.totalCount} mods in ${S.state.bisect.clusters.length} groups.`);
@@ -1550,6 +1686,44 @@ async function onGameExited(ev) {
       ? `The game ran for ${dur} and wrote a crash dump: <b>${esc(crash.kind)}</b>${crash.where ? ` at <span class="mono">${esc(crash.where)}</span>` : ''}${crash.detail ? `, ${esc(crash.detail)}` : ''}.`
       : `The game exited after ${dur} without a crash dump${ev.noCleanExit ? ', but it did not shut down cleanly' : ''}.`;
   if (S.view === 'crash') renderCrash();
+  if (ev.preflight) {
+    refreshUpdates();
+    if (ev.preflight.state === 'unsure') {
+      const up = await dialog({
+        title: 'Pre-flight: <span class="serif">did it get there?</span>',
+        body: `<p>${esc(ev.preflight.how)}, so Warloader3 could not tell by itself. ${desc}</p><p>Did the main menu come up and respond?</p>`,
+        buttons: [{ label: 'Not sure', value: null }, { label: 'No, it hung', kind: 'danger', value: 'no' }, { label: 'Yes, the menu was up', kind: 'primary', value: 'yes' }],
+      });
+      if (!up) { toast('Pre-flight left unclear. Run it again when you can watch the game start.'); return; }
+      try {
+        const p = await api(wl.preflightAnswer, ev.preflight.launchedAt, up === 'yes');
+        ev.preflight = { ...ev.preflight, state: p.state, how: p.how };
+      } catch (e) { fail(e); return; }
+    }
+    if (ev.preflight.state === 'passed') {
+      const go = await dialog({
+        title: 'Pre-flight <span class="serif">passed</span>',
+        body: `<p><span class="pf passed">Passed</span>${esc(ev.preflight.how)}. ${ev.preflight.reason === 'menu' ? `Warloader3 closed the game again${dur ? ` after ${dur}` : ''}.` : ''}</p><p class="muted">This mod set starts without crashing. A crash while loading or playing a campaign is still possible; the crash hunt can find that too.</p>`,
+        buttons: [{ label: 'Later', value: null }, { label: 'Continue campaign', kind: 'outline', value: 'continue' }, { label: 'Launch <span class="arrow">↗</span>', kind: 'primary', value: 'launch' }],
+      });
+      if (go === 'continue') continueCampaign();
+      else if (go === 'launch') {
+        try {
+          const r = await api(wl.launch, S.state.active.name, S.entries);
+          noteWritten(r.written);
+          launchToast(r);
+        } catch (e) { fail(e); }
+      }
+    } else {
+      const go = await dialog({
+        title: 'Pre-flight <span class="serif">failed</span>',
+        body: `<p><span class="pf failed">Failed</span>${esc(ev.preflight.how)}.</p><p>${desc}</p><p class="muted">Better not load a campaign with this mod set. The crash hunt finds the mod that causes it${S.updates && S.updates.enabledUpdated.length ? `; it can start with the ${S.updates.enabledUpdated.length} recently updated mods` : ''}.</p>`,
+        buttons: [{ label: 'Close', value: null }, { label: 'Crash hunt <span class="arrow">→</span>', kind: 'primary', value: 'hunt' }],
+      });
+      if (go === 'hunt') { S.huntFocus = !!(S.updates && S.updates.enabledUpdated.length); showView('crash'); }
+    }
+    return;
+  }
   const b = S.state.bisect;
   if (ev.bisect && b && b.phase !== 'done' && !verdictBusy) {
     let p = null;
@@ -1626,11 +1800,17 @@ function wire() {
   });
   $$('.nav').forEach((b) => (b.onclick = () => showView(b.dataset.view)));
   wl.onGameExited(onGameExited);
-  wl.onGameStarted(() => toast('Warhammer III is running.'));
+  wl.onGameStarted((p) => toast(p && p.preflight ? 'Warhammer III is running (pre-flight check: wait for the main menu).' : 'Warhammer III is running.'));
   wl.onLaunchStatus((p) => toast(esc(p.text)));
+  wl.onPreflightPassed((p) => toast(`Pre-flight: ${esc(p.how)}. Closing the game…`));
+  wl.onPreflightUnsure((p) => toast(`Pre-flight: ${esc(p.how)}. If the main menu is up, quit the game from the menu; Warloader3 asks you afterwards.`));
+  wl.onPreflightCloseFailed(() => toast('Warloader3 could not close the game. Quit it from the main menu; the pre-flight result follows when it has closed.', 'error'));
   document.addEventListener('click', (ev) => {
     const a = ev.target.closest('[data-goto]');
-    if (a) { ev.preventDefault(); showView(a.dataset.goto); }
+    if (a) { ev.preventDefault(); showView(a.dataset.goto); return; }
+    // Workshop links outside the mod table (dialogs); the table handles its own.
+    const ws = ev.target.closest('[data-ws]');
+    if (ws && !ws.closest('#modsBody')) { ev.preventDefault(); api(wl.openWorkshop, ws.dataset.ws).catch(fail); }
   });
   $('#search').oninput = (ev) => { S.search = ev.target.value; renderMods(); };
   $('#statusFilters').onclick = (ev) => {
@@ -1713,6 +1893,7 @@ function wire() {
   };
   $('#saveBtn').onclick = saveProfile;
   $('#launchBtn').onclick = launch;
+  $('#continueBtn').onclick = () => continueCampaign();
 
   $('#profileSelect').onchange = async (ev) => {
     const name = ev.target.value;

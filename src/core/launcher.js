@@ -74,16 +74,28 @@ function gameRunning() {
  * Work out the command for a launch method. Returns { cmd, args, cwd, env, method, notes[] } or throws.
  * Methods: 'proton' (Linux, runs the game's Proton directly), 'steam' (steam -applaunch), 'direct' (Windows).
  */
-function plan(install, method) {
+/**
+ * Arguments that make the game load a campaign save straight away (what CA's launcher passes for
+ * "Continue campaign"): Warhammer3.exe game_startup_mode campaign_load "<save>" ; used_mods.txt;
+ */
+function campaignLoadArgs(saveFile) {
+  const name = String(saveFile || '');
+  if (!/\.save$/i.test(name) || /["\\/;\r\n]/.test(name)) throw new Error(`Not a save file name: ${name}`);
+  return ['game_startup_mode', 'campaign_load', name, ';'];
+}
+
+function plan(install, method, { startupArgs = [] } = {}) {
   const notes = [];
   if (!install.gameDir) throw new Error('Game folder not found');
   if (method === 'steam') {
+    // Steam passes -applaunch arguments on as one command line, so an argument with spaces would be split.
+    if (startupArgs.some((a) => /\s/.test(a))) throw new Error('This save name contains spaces, which the Steam launch method cannot pass to the game. Use the Proton (direct) launch method in Settings, or continue a save without spaces in its name.');
     const steamCmd = process.platform === 'win32' ? path.join(install.steamRoot || 'C:\\Program Files (x86)\\Steam', 'steam.exe') : 'steam';
     notes.push('Steam starts the game with its own launch command. Set the launch option shown in Settings, otherwise CA\'s launcher starts and rewrites used_mods.txt.');
-    return { method, cmd: steamCmd, args: ['-applaunch', APP_ID, MOD_ARG], cwd: install.gameDir, env: cleanEnv(), notes };
+    return { method, cmd: steamCmd, args: ['-applaunch', APP_ID, ...startupArgs, MOD_ARG], cwd: install.gameDir, env: cleanEnv(), notes };
   }
   if (method === 'direct' || process.platform === 'win32') {
-    return { method: 'direct', cmd: install.exe, args: [MOD_ARG], cwd: install.gameDir, env: cleanEnv(), notes };
+    return { method: 'direct', cmd: install.exe, args: [...startupArgs, MOD_ARG], cwd: install.gameDir, env: cleanEnv(), notes };
   }
   // Proton
   if (!install.protonDir) throw new Error(`No Proton found for the game (compat tool: ${install.compatTool || 'none set'}). Pick one for the game in Steam, or use the Steam launch method.`);
@@ -99,12 +111,12 @@ function plan(install, method) {
     SteamAppId: APP_ID,
     SteamGameId: APP_ID,
   };
-  return { method: 'proton', cmd: proton, args: ['waitforexitandrun', install.exe, MOD_ARG], cwd: install.gameDir, env, notes };
+  return { method: 'proton', cmd: proton, args: ['waitforexitandrun', install.exe, ...startupArgs, MOD_ARG], cwd: install.gameDir, env, notes };
 }
 
 /** Start the game. Output goes to `logFile`. Resolves once the process has been spawned. */
-function launch(install, method, { logFile, dryRun = false } = {}) {
-  const p = plan(install, method);
+function launch(install, method, { logFile, dryRun = false, startupArgs = [] } = {}) {
+  const p = plan(install, method, { startupArgs });
   if (p.method !== 'steam' && !steamRunning()) {
     p.notes.push('Steam is not running; the game needs it for Workshop and achievements. Start Steam first if the game exits right away.');
   }
@@ -123,6 +135,50 @@ function launch(install, method, { logFile, dryRun = false } = {}) {
       resolve({ ...p, env: undefined, pid: child.pid });
     });
   });
+}
+
+/**
+ * Process ids of the game itself: processes whose program (argv[0]) is Warhammer3.exe, as Wine shows it
+ * ("Z:\\...\\Warhammer3.exe"). Wrappers that only mention it (Proton, Steam's reaper, a shell) are left alone;
+ * they exit by themselves once the game is gone.
+ */
+function gamePids(procDir = '/proc') {
+  if (process.platform === 'win32') return [];
+  const out = [];
+  let names = [];
+  try { names = fs.readdirSync(procDir); } catch { return out; }
+  for (const n of names) {
+    if (!/^\d+$/.test(n) || Number(n) === process.pid) continue;
+    let argv0 = '';
+    try { argv0 = fs.readFileSync(`${procDir}/${n}/cmdline`, 'latin1').split('\0')[0]; } catch { continue; }
+    if (/(^|[\\/])Warhammer3\.exe$/i.test(argv0)) out.push(Number(n));
+  }
+  return out;
+}
+
+/**
+ * Close the game: ask politely (SIGTERM / taskkill), then force it after `graceMs`.
+ * Resolves to { pids, closed }: the game processes found, and whether the game is gone afterwards.
+ */
+async function closeGame({ graceMs = 10000, settleMs = 15000 } = {}) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  if (process.platform === 'win32') {
+    try { execFileSync('taskkill', ['/IM', 'Warhammer3.exe']); } catch { /* not running */ }
+    await sleep(graceMs);
+    try { execFileSync('taskkill', ['/F', '/IM', 'Warhammer3.exe']); } catch { /* gone */ }
+    await sleep(2000);
+    return { pids: [], closed: !gameRunning() };
+  }
+  const pids = gamePids();
+  const signal = (sig) => gamePids().forEach((pid) => { try { process.kill(pid, sig); } catch { /* gone */ } });
+  signal('SIGTERM');
+  let until = Date.now() + graceMs;
+  while (gamePids().length && Date.now() < until) await sleep(500);
+  if (gamePids().length) signal('SIGKILL');
+  // Proton and Steam's reaper exit once Wine has shut down.
+  until = Date.now() + settleMs;
+  while (gameRunning() && Date.now() < until) await sleep(500);
+  return { pids, closed: !gameRunning() };
 }
 
 /** Start the Steam client in the background and wait until it runs (and has had a moment to log in). */
@@ -145,4 +201,4 @@ async function startSteam(install, { timeoutMs = 90000, settleMs = 10000, onStat
   return { started: true };
 }
 
-module.exports = { cleanEnv, startSteam, plan, launch, steamRunning, gameRunning, STEAM_LAUNCH_OPTION, MOD_ARG };
+module.exports = { campaignLoadArgs, closeGame, gamePids, cleanEnv, startSteam, plan, launch, steamRunning, gameRunning, STEAM_LAUNCH_OPTION, MOD_ARG };

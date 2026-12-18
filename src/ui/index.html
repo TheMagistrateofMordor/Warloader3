@@ -35,8 +35,9 @@
           <button role="menuitem" data-act="usedmods">New from current used_mods.txt</button>
           <button role="menuitem" data-act="rename">Rename…</button>
           <hr>
-          <button role="menuitem" data-act="export">Export…</button>
-          <button role="menuitem" data-act="import">Import profile / used_mods.txt…</button>
+          <button role="menuitem" data-act="export">Export this profile…</button>
+          <button role="menuitem" data-act="exportAll">Export all profiles…</button>
+          <button role="menuitem" data-act="import">Import profiles / used_mods.txt…</button>
           <hr>
           <button role="menuitem" data-act="delete" class="danger">Delete profile</button>
         </div>
@@ -47,6 +48,7 @@
 
     <div class="top-actions">
       <button class="btn outline" id="saveBtn" disabled>Save profile</button>
+      <button class="btn outline" id="continueBtn" title="Continue campaign: start the game straight into your newest save">Continue</button>
       <button class="btn primary" id="launchBtn"><span>Launch Warhammer III</span><span class="arrow">↗</span></button>
     </div>
   </header>
@@ -74,6 +76,7 @@
           <button class="chip" data-status="problems">Problems</button>
           <button class="chip" data-status="new">New</button>
           <button class="chip" data-status="recent">Updated &lt; 7 days</button>
+          <button class="chip" data-status="sinceplay" title="Updated on the Workshop since you last played">Updated since last play</button>
         </div>
 
         <p class="eyebrow">Workshop category</p>
@@ -93,6 +96,7 @@
           </div>
           <div class="summary" id="modsSummary"></div>
         </div>
+        <div id="updatesBanner"></div>
         <div class="toolbar">
           <div class="group">
             <button class="btn outline sm switch" id="autoSortBtn" role="switch" aria-checked="true" title="Keep the load order sorted automatically: alphabetical, patches above their base mod, dependencies above the mods that need them. Mods you give a number keep that position.">

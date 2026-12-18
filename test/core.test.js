@@ -426,3 +426,122 @@ test('a save belongs to the launch session it was written in', () => {
   assert.equal(sessionFor(250 * min, sessions).id, 3);
   assert.equal(sessionFor(5 * min, sessions), null);
 });
+
+test('pre-flight: passes once the script log settled, fails on crash or early exit', () => {
+  const { evaluate } = require('../src/core/preflight');
+  const t0 = 1_000_000;
+  const base = { launchedAt: t0, firstSeen: t0 + 5000, running: true, crash: null };
+  assert.equal(evaluate({ ...base, now: t0 + 30000, luaLog: null }).state, 'waiting');
+  assert.equal(evaluate({ ...base, now: t0 + 30000, luaLog: { mtime: t0 - 1, hasModBlock: true } }).state, 'waiting'); // old log
+  assert.equal(evaluate({ ...base, now: t0 + 50000, luaLog: { mtime: t0 + 40000, hasModBlock: true } }).state, 'waiting'); // still being written
+  assert.equal(evaluate({ ...base, now: t0 + 61000, luaLog: { mtime: t0 + 40000, hasModBlock: true } }).reason, 'menu');
+  assert.equal(evaluate({ ...base, now: t0 + 250000, luaLog: null }).state, 'unsure'); // could be a hang
+  assert.equal(evaluate({ ...base, now: t0 + 20000, running: false, luaLog: null }).reason, 'exited');
+  assert.equal(evaluate({ ...base, firstSeen: null, now: t0 + 130000, running: false, luaLog: null }).reason, 'not-started');
+  assert.equal(evaluate({ ...base, now: t0 + 20000, crash: {}, luaLog: null }).state, 'failed');
+});
+
+test('update watch: last played and mods updated since', () => {
+  const { lastPlayed, changedSince } = require('../src/core/updates');
+  const sessions = [{ start: 5000, dryRun: false }, { start: 90000, bisect: true }, { start: 95000, dryRun: true }];
+  assert.equal(lastPlayed({ modifiedLogTime: 3000, sessions }), 5000);
+  assert.equal(lastPlayed({ modifiedLogTime: 70000, sessions }), 70000);
+  assert.equal(lastPlayed({}), null);
+  // the game rewrote modified.log during a pre-flight check: that is not playing
+  assert.equal(lastPlayed({ modifiedLogTime: 30000, sessions: [...sessions, { start: 29000, end: 60000, preflight: true }] }), 5000);
+  const mods = [
+    { key: 'a.pack', pack: 'a.pack', timeUpdated: 10, title: 'A' },
+    { key: 'b.pack', pack: 'b.pack', timeUpdated: 2 },
+    { key: 'c.pack', pack: 'c.pack', timeUpdated: 20 },
+  ];
+  const r = changedSince(5000, mods, [{ pack: 'A.pack', enabled: true }, { pack: 'c.pack', enabled: false }]);
+  assert.deepEqual(r.updated.map((u) => u.key), ['c.pack', 'a.pack']);
+  assert.deepEqual(r.enabledUpdated.map((u) => u.key), ['a.pack']);
+  assert.equal(changedSince(null, mods, []).updated.length, 0);
+});
+
+test('profile export/import round trip, missing mods, used_mods.txt import', () => {
+  const io = require('../src/core/profileio');
+  const mods = [{ key: 'a.pack', pack: 'a.pack', workshopId: '11', title: 'Mod A' }, { key: 'b.pack', pack: 'b.pack' }];
+  const profiles = {
+    Main: { autoSort: false, entries: [{ pack: 'a.pack', enabled: true, pin: 2 }, { pack: 'b.pack', enabled: false }, { pack: 'gone.pack', enabled: true, workshopId: '99' }] },
+    Other: { entries: [{ pack: 'b.pack', enabled: true }] },
+  };
+  const one = io.exportOne('Main', profiles.Main, mods, new Date(0));
+  assert.equal(one.format, io.FORMAT_ONE);
+  assert.deepEqual(one.entries[0], { pack: 'a.pack', enabled: true, pin: 2, workshopId: '11', title: 'Mod A' });
+  const back = io.parseImport('main.json', JSON.stringify(one));
+  assert.equal(back.length, 1);
+  assert.equal(back[0].name, 'Main');
+  assert.equal(back[0].autoSort, false);
+  assert.equal(back[0].entries.length, 3);
+  const all = io.parseImport('x.json', JSON.stringify(io.exportAll(profiles, 'Main', mods)));
+  assert.deepEqual(all.map((p) => p.name), ['Main', 'Other']);
+  // only enabled, not installed mods are reported, with their Workshop id
+  assert.deepEqual(io.missingMods(back[0].entries, mods), [{ pack: 'gone.pack', workshopId: '99', title: null }]);
+  const used = io.parseImport('/x/used_mods.txt', 'working_directory "C:/w";\nmod "a.pack";\nmod "b.pack";\n');
+  assert.deepEqual(used[0].used.mods, ['a.pack', 'b.pack']);
+  assert.equal(used[0].name, 'used_mods');
+  assert.throws(() => io.parseImport('x.json', '{"foo":1}'), /Not a Warloader3 profile/);
+  assert.throws(() => io.parseImport('x.json', '{bad'), /Not a valid JSON/);
+  assert.throws(() => io.parseImport('x.txt', 'hello'), /No mods/);
+  assert.equal(io.uniqueName('Main', (n) => n === 'Main' || n === 'Main (2)'), 'Main (3)');
+});
+
+test('continue campaign arguments and launch plan', () => {
+  const { campaignLoadArgs, plan } = require('../src/core/launcher');
+  assert.deepEqual(campaignLoadArgs('Reikland_Quick Save.613.save'), ['game_startup_mode', 'campaign_load', 'Reikland_Quick Save.613.save', ';']);
+  assert.throws(() => campaignLoadArgs('a";b.save'));
+  assert.throws(() => campaignLoadArgs('../x.save'));
+  assert.throws(() => campaignLoadArgs('notes.txt'));
+  const p = plan({ gameDir: '/g', exe: '/g/Warhammer3.exe', steamRoot: '/s' }, 'steam', { startupArgs: campaignLoadArgs('s.save') });
+  assert.deepEqual(p.args.slice(-5), ['game_startup_mode', 'campaign_load', 's.save', ';', 'used_mods.txt;']);
+});
+
+test('bisect focus: only the focused groups are suspects', () => {
+  const bisect = require('../src/core/bisect');
+  const mods = [];
+  const entries = [];
+  for (let i = 0; i < 20; i++) {
+    const p = `m${i}.pack`;
+    mods.push({ key: p, pack: p, dependencies: i === 5 ? ['m6.pack'] : [] });
+    entries.push({ pack: p, enabled: true });
+  }
+  const s = bisect.create({ profile: 'p', entries, mods, vanillaCheck: false, focus: ['M5.pack', 'm12.pack'] });
+  assert.equal(s.suspects.length, 2); // {m5, m6} and {m12}
+  assert.ok(bisect.testPacks(s).includes('m0.pack')); // cleared mods stay enabled
+  const none = bisect.create({ profile: 'p', entries, mods, vanillaCheck: false, focus: ['nope.pack'] });
+  assert.equal(none.suspects.length, none.clusters.length); // unknown focus: normal hunt
+});
+
+test('gamePids: only the game process, not wrappers that mention it', () => {
+  const { gamePids } = require('../src/core/launcher');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wl-proc-'));
+  const proc = (pid, argv) => {
+    fs.mkdirSync(path.join(dir, String(pid)));
+    fs.writeFileSync(path.join(dir, String(pid), 'cmdline'), `${argv.join('\0')}\0`);
+  };
+  proc(100, ['Z:\\home\\u\\steamapps\\common\\Total War WARHAMMER III\\Warhammer3.exe', 'used_mods.txt;']);
+  proc(101, ['python3', '/s/proton', 'waitforexitandrun', '/g/Warhammer3.exe']);
+  proc(102, ['tail', '-f', 'Warhammer3.exe.log']);
+  proc(103, ['Warhammer3.exe', '900']);
+  fs.mkdirSync(path.join(dir, 'self'));
+  assert.deepEqual(gamePids(dir).sort(), [100, 103]);
+  fs.rmSync(dir, { recursive: true });
+});
+
+test('review fixes: update dismissal, empty profile file, Steam method and spaces', () => {
+  const { dismissal, isDismissed } = require('../src/core/updates');
+  const r1 = { since: 100, enabledUpdated: [{ timeUpdated: 5 }, { timeUpdated: 9 }] };
+  const d = dismissal(r1);
+  assert.equal(isDismissed(r1, d), true);
+  assert.equal(isDismissed({ since: 100, enabledUpdated: [...r1.enabledUpdated, { timeUpdated: 12 }] }, d), false); // newer update shows again
+  assert.equal(isDismissed({ since: 200, enabledUpdated: r1.enabledUpdated }, d), false); // played since
+  assert.equal(isDismissed(r1, undefined), false);
+  const io = require('../src/core/profileio');
+  assert.throws(() => io.parseImport('x.json', JSON.stringify({ format: io.FORMAT_ALL, profiles: [] })), /no profiles/);
+  const { plan, campaignLoadArgs } = require('../src/core/launcher');
+  const inst = { gameDir: '/g', exe: '/g/Warhammer3.exe', steamRoot: '/s' };
+  assert.throws(() => plan(inst, 'steam', { startupArgs: campaignLoadArgs('Reikland_Quick Save.1.save') }), /spaces/);
+  assert.ok(plan(inst, 'steam', { startupArgs: campaignLoadArgs('Reikland_Auto-save.1.save') }));
+});

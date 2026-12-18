@@ -16,6 +16,9 @@ const bisect = require('../core/bisect');
 const { listCrashes, groupCrashes, compactCrash, compareSignatures } = require('../core/minidump');
 const saves = require('../core/saves');
 const history = require('../core/history');
+const preflightCheck = require('../core/preflight');
+const updates = require('../core/updates');
+const profileio = require('../core/profileio');
 
 app.setName('Warloader3');
 const CONFIG_DIR = process.env.WARLOADER_CONFIG_DIR || path.join(app.getPath('appData'), 'warloader3');
@@ -248,9 +251,11 @@ function maybeBackupSaves(content, { reason, profile, force = false } = {}) {
   }
 }
 
-async function startGame(entries, { profile = null, bisect: isBisect = false } = {}) {
-  if (!DRY_LAUNCH && launcher.gameRunning()) throw new Error('Warhammer III is already running.');
+async function startGame(entries, { profile = null, bisect: isBisect = false, save = null, preflight = false } = {}) {
+  if ((!DRY_LAUNCH || FAKE_GAME) && launcher.gameRunning()) throw new Error('Warhammer III is already running.');
   const method = store.settings.launchMethod;
+  const startupArgs = save ? launcher.campaignLoadArgs(save) : [];
+  if (save && !saves.listSaves(scanResult.install.appDataDir).some((f) => f.file === save)) throw new Error(`Save not found: ${save}`);
   // The game needs a running Steam client; `steam -applaunch` starts it by itself.
   let steamStarted = false;
   if (!DRY_LAUNCH && method !== 'steam' && store.settings.startSteam && !launcher.steamRunning()) {
@@ -259,38 +264,100 @@ async function startGame(entries, { profile = null, bisect: isBisect = false } =
     log('steam started before launch');
   }
   const { content } = usedModsFor(entries);
-  const savesBackup = isBisect ? null : maybeBackupSaves(content, { reason: 'mod set changed', profile });
+  const savesBackup = isBisect || preflight ? null : maybeBackupSaves(content, { reason: 'mod set changed', profile });
   const written = doWrite(entries);
   const res = await launcher.launch(scanResult.install, method, {
     logFile: path.join(CONFIG_DIR, 'logs', 'last-launch.log'),
     dryRun: DRY_LAUNCH,
+    startupArgs,
   });
   const at = Date.now();
-  store.state.lastLaunch = { time: at, profile, method: res.method, bisect: isBisect };
+  store.state.lastLaunch = { time: at, profile, method: res.method, bisect: isBisect, save, preflight };
   // Remember the mod set of this session, so saves made during it can be traced back to it.
-  const packs = usedModsFor(entries).content.split('\r\n').map((l) => (/^mod "(.*)";$/.exec(l) || [])[1]).filter(Boolean);
-  store.state.sessions = [...(store.state.sessions || []), { id: at, start: at, end: null, profile, bisect: isBisect, packs, dryRun: !!res.dryRun }].slice(-60);
-  store.state.lastLaunchModsHash = hash(content);
+  const packs = packsOf(content);
+  store.state.sessions = [...(store.state.sessions || []), { id: at, start: at, end: null, profile, bisect: isBisect, preflight, packs, dryRun: !!res.dryRun && !FAKE_GAME }].slice(-60);
+  if (!preflight) store.state.lastLaunchModsHash = hash(content);
   store.save();
-  log('launch', res.dryRun ? '(dry run)' : `pid ${res.pid}`, res.method, `${written.count} mods`, profile ? `profile ${profile}` : '', isBisect ? 'bisect' : '');
+  log('launch', res.dryRun ? '(dry run)' : `pid ${res.pid}`, res.method, `${written.count} mods`, profile ? `profile ${profile}` : '', isBisect ? 'bisect' : '', save ? `save ${save}` : '', preflight ? 'pre-flight' : '');
   res.steamStarted = steamStarted;
   res.savesBackup = savesBackup && !savesBackup.skipped && savesBackup.set ? { id: savesBackup.set.id, files: savesBackup.set.files.length } : null;
-  if (!res.dryRun) watchGame(at, isBisect);
+  if (FAKE_GAME) startFakeGame();
+  if (!res.dryRun || FAKE_GAME) watchGame(at, { isBisect, preflight: preflight ? { modsHash: hash(content), profile } : null });
   return { written, launch: res };
 }
 
-/** Poll for the game process; report when it exits, with any crash dump written since the launch. */
-function watchGame(launchedAt, isBisect) {
+const packsOf = (content) => content.split('\r\n').map((l) => (/^mod "(.*)";$/.exec(l) || [])[1]).filter(Boolean);
+
+// Testing aid: with WARLOADER_DRY_LAUNCH=1 and WARLOADER_FAKE_GAME=1 a stand-in process named Warhammer3.exe
+// runs instead of the game, so the exit monitor and the pre-flight check can be exercised.
+const FAKE_GAME = DRY_LAUNCH && process.env.WARLOADER_FAKE_GAME === '1';
+// Shorter pre-flight timings for automated tests of fake games.
+const PF_OPTS = FAKE_GAME && process.env.WARLOADER_PREFLIGHT_TIMEOUT ? { timeoutMs: Number(process.env.WARLOADER_PREFLIGHT_TIMEOUT) } : {};
+function startFakeGame() {
+  const { spawn } = require('child_process');
+  spawn('bash', ['-c', 'exec -a Warhammer3.exe sleep 900'], { detached: true, stdio: 'ignore' }).unref();
+}
+
+function luaLogPath() {
+  return process.env.WARLOADER_LUA_LOG || (scanResult && scanResult.install.gameDir ? path.join(scanResult.install.gameDir, 'lua_mod_log.txt') : null);
+}
+function luaLogState() {
+  const p = luaLogPath();
+  try {
+    const st = fs.statSync(p);
+    const fd = fs.openSync(p, 'r');
+    const buf = Buffer.alloc(Math.min(st.size, 4096));
+    fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    return { mtime: st.mtimeMs, hasModBlock: /Loading Mods/.test(buf.toString('latin1')) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Poll for the game process; report when it exits, with any crash dump written since the launch.
+ * During a pre-flight check the game is closed again once it reached the main menu.
+ */
+function watchGame(launchedAt, { isBisect = false, preflight = null } = {}) {
   if (monitor) clearInterval(monitor);
   let seen = false;
   let firstSeen = null;
-  monitor = setInterval(() => {
+  let verdict = null; // pre-flight outcome once decided
+  let closing = false;
+  const newCrash = () => {
+    const install = scanResult.install;
+    return listCrashes(install.appDataDir, { gameDir: install.gameDir, limit: 5 }).filter((c) => c.mtime >= launchedAt - 2000)[0] || null;
+  };
+  monitor = setInterval(async () => {
     const running = launcher.gameRunning();
     const now = Date.now();
     if (running && !seen) {
       seen = true;
       firstSeen = now;
-      send('game:started', { at: now });
+      send('game:started', { at: now, preflight: !!preflight });
+    }
+    if (preflight && !verdict && running) {
+      const ev = preflightCheck.evaluate({ now, launchedAt, firstSeen, running, luaLog: luaLogState(), crash: null }, PF_OPTS);
+      if (ev.state === 'passed') {
+        verdict = ev;
+        send('preflight:passed', { how: ev.how });
+        log('pre-flight passed:', ev.how);
+        if (!closing) {
+          closing = true;
+          launcher.closeGame()
+            .then((r) => {
+              log('closing the game:', r.closed ? 'done' : 'still running', `pids ${r.pids.join(',') || 'none found'}`);
+              if (!r.closed) send('preflight:closeFailed', {});
+            })
+            .catch((err) => log('closing the game failed', err));
+        }
+      } else if (ev.state === 'unsure') {
+        // Running for minutes without a sign of the menu: could be slow or hung. Leave it to the user.
+        verdict = ev;
+        send('preflight:unsure', { how: ev.how });
+        log('pre-flight unsure:', ev.how);
+      }
     }
     if (!running && (seen || now - launchedAt > 120000)) {
       clearInterval(monitor);
@@ -298,24 +365,43 @@ function watchGame(launchedAt, isBisect) {
       // give the crash reporter a moment to finish writing
       setTimeout(() => {
         const install = scanResult.install;
-        const crashes = listCrashes(install.appDataDir, { gameDir: install.gameDir, limit: 5 }).filter((c) => c.mtime >= launchedAt - 2000);
+        const crash = newCrash();
         const noCleanExit = install.appDataDir ? fs.existsSync(path.join(install.appDataDir, 'logs', 'no_clean_exit')) : false;
         const ses = (store.state.sessions || []).find((x) => x.start === launchedAt);
         if (ses) {
           ses.end = Date.now();
           store.save();
         }
-        log('game exited', seen ? `after ${Math.round((Date.now() - firstSeen) / 1000)} s` : '(never seen)', crashes[0] ? `crash ${crashes[0].file} ${crashes[0].signature}` : 'no dump', noCleanExit ? 'no_clean_exit' : '');
+        let pre = null;
+        if (preflight) {
+          // A crash dump always fails the check, even when it came while closing the game.
+          pre = crash ? { state: 'failed', reason: 'crash', how: 'crash dump' }
+            : verdict || preflightCheck.evaluate({ now: Date.now(), launchedAt, firstSeen, running: false, luaLog: luaLogState(), crash: null });
+          if (pre.state === 'waiting') pre = { state: 'failed', reason: 'exited', how: 'the game closed before the main menu' };
+          // We killed the game at the main menu, so it could not remove its own "did not shut down cleanly"
+          // marker. Take away the one this run created, so the next start does not see an unclean exit.
+          if (pre.state === 'passed' && closing && noCleanExit) {
+            const marker = path.join(install.appDataDir, 'logs', 'no_clean_exit');
+            try {
+              if (fs.statSync(marker).mtimeMs >= launchedAt - 2000) fs.unlinkSync(marker);
+            } catch { /* gone already */ }
+          }
+          store.state.preflight = { time: Date.now(), modsHash: preflight.modsHash, profile: preflight.profile, state: pre.state, how: pre.how, crash: crash ? compactCrash(crash) : null, launchedAt };
+          store.save();
+          log('pre-flight result:', pre.state, pre.how);
+        }
+        log('game exited', seen ? `after ${Math.round((Date.now() - firstSeen) / 1000)} s` : '(never seen)', crash ? `crash ${crash.file} ${crash.signature}` : 'no dump', noCleanExit ? 'no_clean_exit' : '');
         send('game:exited', {
           started: seen,
           durationMs: seen ? Date.now() - firstSeen : 0,
-          crash: crashes[0] || null,
-          noCleanExit,
+          crash,
+          noCleanExit: noCleanExit && !(pre && pre.state === 'passed'), // we closed it ourselves
           bisect: isBisect,
+          preflight: pre ? { ...pre, launchedAt } : null,
         });
       }, 2500);
     }
-  }, 3000);
+  }, FAKE_GAME ? 1000 : 3000);
 }
 
 function send(channel, payload) {
@@ -404,39 +490,51 @@ function registerIpc() {
     store.setKnownGood(name, null);
     return profileView(name);
   });
-  h('profile:export', async (name, entries) => {
-    const r = await dialog.showSaveDialog(win, { title: 'Export profile', defaultPath: `${name}.warloader3.json`, filters: [{ name: 'Warloader3 profile', extensions: ['json'] }] });
+  // File dialogs; WARLOADER_FILE_DIALOG answers them with a fixed path (for automated tests).
+  const saveDialog = async (opts) => (process.env.WARLOADER_FILE_DIALOG ? { canceled: false, filePath: process.env.WARLOADER_FILE_DIALOG } : dialog.showSaveDialog(win, opts));
+  const openDialog = async (opts) => (process.env.WARLOADER_FILE_DIALOG ? { canceled: false, filePaths: [process.env.WARLOADER_FILE_DIALOG] } : dialog.showOpenDialog(win, opts));
+  h('profile:export', async (name, entries, opts = {}) => {
+    const all = !!opts.all;
+    const stamp = new Date().toISOString().slice(0, 10);
+    const r = await saveDialog({
+      title: all ? 'Export all profiles' : 'Export profile',
+      defaultPath: path.join(app.getPath('documents'), all ? `warloader3-profiles-${stamp}.json` : `${name.replace(/[\\/:*?"<>|]/g, '_')}.warloader3.json`),
+      filters: [{ name: 'Warloader3 profiles', extensions: ['json'] }],
+    });
     if (r.canceled || !r.filePath) return null;
-    const data = { format: 'warloader3-profile', version: 1, name, exportedAt: new Date().toISOString(), entries: normalizeEntries(entries) };
-    fs.writeFileSync(r.filePath, JSON.stringify(data, null, 2));
-    return r.filePath;
+    let data;
+    if (all) {
+      // Unsaved changes of the open profile go along.
+      const profiles = { ...store.state.profiles };
+      if (name && entries) profiles[name] = { ...(profiles[name] || {}), entries };
+      data = profileio.exportAll(profiles, name, slimMods());
+    } else {
+      data = profileio.exportOne(name, { ...(store.state.profiles[name] || {}), entries }, slimMods());
+    }
+    fs.writeFileSync(r.filePath, `${JSON.stringify(data, null, 2)}\n`);
+    log('exported', all ? `${data.profiles.length} profiles` : `profile ${name}`, 'to', r.filePath);
+    return { path: r.filePath, count: all ? data.profiles.length : 1 };
   });
   h('profile:import', async () => {
-    const r = await dialog.showOpenDialog(win, {
-      title: 'Import profile or mod list',
+    const r = await openDialog({
+      title: 'Import profiles or a mod list',
       properties: ['openFile'],
-      filters: [{ name: 'Profile or used_mods.txt', extensions: ['json', 'txt'] }],
+      filters: [{ name: 'Warloader3 profiles or used_mods.txt', extensions: ['json', 'txt'] }],
     });
     if (r.canceled || !r.filePaths.length) return null;
     const file = r.filePaths[0];
-    const text = fs.readFileSync(file, 'utf8');
-    let name;
-    let entries;
-    if (/\.json$/i.test(file)) {
-      const d = JSON.parse(text);
-      if (d.format !== 'warloader3-profile' || !Array.isArray(d.entries)) throw new Error('Not a Warloader3 profile file');
-      name = d.name || path.basename(file, '.json');
-      entries = d.entries;
-    } else {
-      const used = require('../core/usedmods').parseUsedMods(text);
-      name = path.basename(file, '.txt');
-      entries = fromUsedMods(used, scanResult.mods, workshopDirMap(used));
+    const parsed = profileio.parseImport(file, fs.readFileSync(file, 'utf8'));
+    const imported = [];
+    for (const p of parsed) {
+      const name = profileio.uniqueName(p.name, (n) => !!store.state.profiles[n]);
+      const entries = p.used ? fromUsedMods(p.used, scanResult.mods, workshopDirMap(p.used)) : p.entries;
+      const missing = profileio.missingMods(entries, scanResult.mods);
+      store.upsertProfile(name, reconcile(entries, scanResult.mods), { autoSort: p.autoSort, source: `import ${path.basename(file)}` });
+      imported.push({ name, missing });
     }
-    let unique = name;
-    for (let i = 2; store.state.profiles[unique]; i++) unique = `${name} (${i})`;
-    store.upsertProfile(unique, reconcile(entries, scanResult.mods));
-    store.setActive(unique);
-    return stateView();
+    store.setActive(imported[0].name);
+    log('imported', imported.map((x) => x.name).join(', '), 'from', file);
+    return { state: stateView(), imported };
   });
   h('usedmods:preview', (entries) => previewUsedMods(entries));
   h('usedmods:write', (name, entries) => {
@@ -455,9 +553,57 @@ function registerIpc() {
     }
     return { method, planned, error, steamRunning: launcher.steamRunning(), gameRunning: launcher.gameRunning() };
   });
-  h('game:launch', async (name, entries) => {
+  h('game:launch', async (name, entries, opts = {}) => {
     if (name) store.upsertProfile(name, entries);
-    return startGame(entries, { profile: name });
+    return startGame(entries, { profile: name, save: opts.save || null });
+  });
+  h('game:preflight', async (name, entries) => {
+    if (name) store.upsertProfile(name, entries);
+    return startGame(entries, { profile: name, preflight: true });
+  });
+  // An 'unsure' check (no sign of the menu) answered by the user after the game closed.
+  h('preflight:answer', (launchedAt, menuUp) => {
+    const p = store.state.preflight;
+    if (!p || p.launchedAt !== launchedAt || p.state !== 'unsure') throw new Error('No open pre-flight check to answer');
+    p.state = menuUp ? 'passed' : 'failed';
+    p.how = menuUp ? 'main menu came up (your answer)' : 'the game hung before the main menu (your answer)';
+    store.save();
+    log('pre-flight answered:', p.state);
+    return p;
+  });
+  // The last pre-flight check, and whether it was for exactly this mod set.
+  h('preflight:status', (entries) => {
+    const p = store.state.preflight;
+    if (!p) return null;
+    return { ...p, current: p.modsHash === hash(usedModsFor(entries).content) };
+  });
+
+  // Continue campaign: the newest save, and how its mod set differs from the profile's.
+  h('saves:continueInfo', (entries, file = null) => {
+    const list = saves.listSaves(scanResult.install.appDataDir);
+    const save = file ? list.find((f) => f.file === file) : list[0];
+    if (!save) return null;
+    const ses = saves.sessionFor(save.mtime, (store.state.sessions || []).filter((x) => !x.dryRun));
+    const mine = packsOf(usedModsFor(entries).content);
+    const out = { save: { file: save.file, mtime: save.mtime, size: save.size }, session: null, diff: null };
+    if (ses) {
+      out.session = { id: ses.id, start: ses.start, profile: ses.profile, count: ses.packs.length, test: ses.bisect ? 'bisect' : ses.preflight ? 'preflight' : null };
+      out.diff = history.diffLists(ses.packs, mine);
+    }
+    return out;
+  });
+
+  // Update watch: mods updated since the game was last played.
+  h('updates:get', (entries) => {
+    const since = updates.lastPlayed({ modifiedLogTime: scanResult.modifiedLog && scanResult.modifiedLog.time, sessions: store.state.sessions || [] });
+    const r = updates.changedSince(since, slimMods(), normalizeEntries(entries));
+    return { ...r, dismissed: updates.isDismissed(r, store.state.updatesDismissed) };
+  });
+  h('updates:dismiss', (entries) => {
+    const since = updates.lastPlayed({ modifiedLogTime: scanResult.modifiedLog && scanResult.modifiedLog.time, sessions: store.state.sessions || [] });
+    store.state.updatesDismissed = updates.dismissal(updates.changedSince(since, slimMods(), normalizeEntries(entries)));
+    store.save();
+    return true;
   });
   h('crashes:list', () => listCrashes(scanResult && scanResult.install.appDataDir, { gameDir: scanResult && scanResult.install.gameDir }));
   h('crashes:patterns', () => groupCrashes(listCrashes(scanResult && scanResult.install.appDataDir, { gameDir: scanResult && scanResult.install.gameDir, limit: 200 })));
@@ -474,7 +620,7 @@ function registerIpc() {
       target = { signature: opts.target, label: g ? g.label : opts.target };
     }
     maybeBackupSaves(usedModsFor(entries).content, { reason: 'crash bisect started', profile: name, force: true });
-    store.setBisect(bisect.create({ target, profile: name, entries: normalizeEntries(entries), mods: scanResult.mods, vanillaCheck: opts.vanillaCheck !== false, mode: opts.mode || 'startup' }));
+    store.setBisect(bisect.create({ target, profile: name, entries: normalizeEntries(entries), mods: scanResult.mods, vanillaCheck: opts.vanillaCheck !== false, mode: opts.mode || 'startup', focus: Array.isArray(opts.focus) ? opts.focus : null }));
     return bview();
   });
   const bisectEntries = () => {

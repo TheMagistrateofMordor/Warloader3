@@ -67,7 +67,7 @@ function split(state) {
   return first;
 }
 
-function create({ target = null, profile, entries, mods, vanillaCheck = true, mode = 'startup' }) {
+function create({ target = null, profile, entries, mods, vanillaCheck = true, mode = 'startup', focus = null }) {
   const enabled = entries.filter((e) => e.enabled).map((e) => e.pack);
   const clusters = clustersFor(enabled, mods);
   const state = {
@@ -80,11 +80,24 @@ function create({ target = null, profile, entries, mods, vanillaCheck = true, mo
     clusters,
     suspects: clusters.map((_, i) => i),
     cleared: [],
+    focus: null,
     phase: vanillaCheck ? 'vanilla' : 'bisect',
     step: null,
     history: [],
     result: null,
   };
+  // Focus (e.g. the mods updated since the game last worked): only groups with one of these mods are
+  // suspects; the others count as cleared from the start, so they stay enabled in every test.
+  if (focus && focus.length) {
+    const f = new Set(focus.map((p) => p.toLowerCase()));
+    const inFocus = (i) => clusters[i].packs.some((p) => f.has(p.toLowerCase()));
+    const sus = state.suspects.filter(inFocus);
+    if (sus.length) {
+      state.cleared = state.suspects.filter((i) => !inFocus(i));
+      state.suspects = sus;
+      state.focus = [...f];
+    }
+  }
   return next(state);
 }
 

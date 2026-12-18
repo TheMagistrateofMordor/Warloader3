@@ -12,7 +12,8 @@ Warloader3 reads your installation directly (packs, Workshop folders, Steam's ow
 **Profiles**
 - Any number of named mod sets (enabled flag + load order per mod), switch with one click.
 - On first start your current `used_mods.txt` is imported as the profile *Imported*, so nothing is lost.
-- New / duplicate / rename / delete, export to JSON, import a profile or any `used_mods.txt`.
+- New / duplicate / rename / delete.
+- **Export and import**: one profile or all of them as a JSON file (load order, pins, Workshop ids and titles), or import any `used_mods.txt`. Importing on another PC lists the enabled mods that are not installed there, each with a button to its Workshop page.
 - Newly installed mods are added to every profile as disabled and marked **NEW**.
 
 **Load order**
@@ -49,8 +50,13 @@ Warloader3 reads your installation directly (packs, Workshop folders, Steam's ow
 
 **Workshop categories**: titles, tags (Battle, Campaign, Compilation, Graphical, Overhaul, UI, Units, …) and update times come from Steam's public Web API (`ISteamRemoteStorage/GetPublishedFileDetails`, no key, only Workshop ids are sent; cached for 12 h). Filter on category, enabled/disabled, problems, new, recently updated; search by name, pack or id. Mods without Workshop data get a category guessed from their contents (dashed label), and you can set your own categories and notes per mod.
 
+**Before you play**
+- **Continue campaign**: starts the game straight into your newest save (or any save from *History & saves*), the way CA's launcher does it (`game_startup_mode campaign_load "<save>"`). When that save was made with other mods than the profile has now, you are warned first and can switch to exactly the save's mod set.
+- **Update watch**: on every start Warloader3 compares the Workshop update times with when you last played (the game's own last start, or your last launch from Warloader3; test launches do not count). A banner names the enabled mods that changed, with *Show them*, a pre-flight check, and a crash hunt that only suspects those mods.
+- **Pre-flight check**: starts the game with the new mod set, waits until the main menu is up (the game rewrites `lua_mod_log.txt` when its script environment loads; once that file has been quiet for 20 s the menu is up, or after 4 minutes of running), then closes the game again. A crash dump or an early exit fails the check. The launch dialog shows whether the current mod set passed, so start-up crashes are caught before a campaign is loaded with that mod set. The game is closed with a signal at the main menu; nothing is being saved at that point.
+
 **Crash hunt**
-- **Crash bisect**: finds the mod that crashes the game in about log₂(mods) launches (8–10 for 240 mods). Each round Warloader3 writes a reduced `used_mods.txt`, starts the game, notices when it exits and whether a crash dump was written, and asks *crashed or worked?*. Mods that depend on each other (declared dependencies, patches and their base) are always switched together, because disabling half a pair crashes the game by itself. Optional first round without any mods rules out Proton, drivers and game files; the last round confirms the suspect by starting everything *except* it. Progress survives a restart of Warloader3; your profile is never changed until you choose *Disable in profile*.
+- **Crash bisect**: finds the mod that crashes the game in about log₂(mods) launches (8–10 for 240 mods). With *Only suspect the mods updated since you last played* only the groups with a recently updated mod are tested, which takes a few launches instead of ten. Each round Warloader3 writes a reduced `used_mods.txt`, starts the game, notices when it exits and whether a crash dump was written, and asks *crashed or worked?*. Mods that depend on each other (declared dependencies, patches and their base) are always switched together, because disabling half a pair crashes the game by itself. Optional first round without any mods rules out Proton, drivers and game files; the last round confirms the suspect by starting everything *except* it. Progress survives a restart of Warloader3; your profile is never changed until you choose *Disable in profile*.
 - **Narrow down within a group**: when the bisect ends on a group of mods that belong together (a framework with its sub-mods, a patch with its base), *Narrow down* tests the group mod by mod in about log₂(group size) more launches. The group is put in dependency order (every mod after the mods it needs), and each test enables the first *n* mods of that order, so a mod is never started without its dependencies. The result names the mod, the mods it needs (which worked on their own), and the mods that need it; *Disable in profile* then switches off only that mod and the mods that depend on it.
 - **Two mods that only crash together**: the bisect always ends on one of them, because the other one sits among the mods that already worked. *Test it alone* starts only the found mod and what it needs. If that crashes, it is the cause by itself. If it works, Warloader3 looks for its partner: each round starts the suspect with half of the other mods (mods that already worked together with it are skipped), then a last round with only the two confirms the pair. When the partner is part of a group, that group is narrowed down to the one mod as well. About log₂(mods) + 2 extra launches. You then choose which of the two to disable. If even the pair alone does not crash, the result says so: then three or more mods are involved, or the crash does not happen every time.
 - **Crash reports**: every `crash_report/*.mdmp` decoded: exception (access violation reading/writing/executing), the module and offset, a plain-language hint (*null pointer: usually a mod referencing a database record that does not exist*, *code outside every module: usually a broken hook from a native-code mod*), the mod DLLs loaded at the time, and the mods updated in the 48 hours before.
@@ -140,19 +146,16 @@ Warloader3's own data lives in `~/.config/warloader3` (profiles, settings, `used
 
 Ideas for next versions, roughly by value:
 
-1. **Continue campaign.** Start straight into the newest save (`game_startup_mode campaign_load "<save>" ;`), with a warning when that save was played with a different mod set than the active profile (the session link above makes this possible).
-2. **Update watch.** Compare Workshop update times on every start and show what changed since the last game: *3 mods updated since you last played*, with the option to test those first in a crash hunt.
-3. **Pre-flight check before a launch.** One click that starts the game with the new mod set in startup mode and closes it at the main menu, to catch start-up crashes before you load a campaign.
-4. **Call stacks in signatures.** Walk the crashing thread's stack (with the game's unwind data) so crashes outside every module can be told apart by where they were called from.
-5. **Row-level DB conflicts.** Today conflicts are file-level. With RPFM schemas, detect the same primary key in different table files (the silent kind of conflict).
-6. **Workshop actions.** Open/subscribe missing dependencies straight from the issue, read *Required items* of each Workshop item, import a Workshop collection as a profile.
-7. **Log viewer.** `lua_mod_log.txt`, script error logs and mod logs in the game folder, filtered per mod, plus `modified.log` versus the profile ("the game did not load X").
-8. **Pack inspector.** Browse a pack's files, table versions and scripts; open in RPFM.
-9. **Native-code allowlist.** Per mod approve or block DLL-loading scripts; offer to remove orphaned DLLs from the game folder (with confirmation).
-10. **CLI and tray.** `warloader3 launch --profile "Campaign"` for Steam launch options and scripts; tray icon with quick profile switch.
-11. **Profile sharing.** Share a profile as a short code or file including Workshop ids, so a friend can subscribe to exactly that set (multiplayer).
-12. **Profile compare.** Two profiles side by side: which mods differ, which are in another order.
-13. **Windows polish & Flatpak.** Test matrix for Windows, Flatpak Steam and multiple libraries; signed builds; AUR publication once the repo is public.
+1. **Call stacks in signatures.** Walk the crashing thread's stack (with the game's unwind data) so crashes outside every module can be told apart by where they were called from.
+2. **Row-level DB conflicts.** Today conflicts are file-level. With RPFM schemas, detect the same primary key in different table files (the silent kind of conflict).
+3. **Workshop actions.** Open/subscribe missing dependencies straight from the issue, read *Required items* of each Workshop item, import a Workshop collection as a profile.
+4. **Log viewer.** `lua_mod_log.txt`, script error logs and mod logs in the game folder, filtered per mod, plus `modified.log` versus the profile ("the game did not load X").
+5. **Pack inspector.** Browse a pack's files, table versions and scripts; open in RPFM.
+6. **Native-code allowlist.** Per mod approve or block DLL-loading scripts; offer to remove orphaned DLLs from the game folder (with confirmation).
+7. **CLI and tray.** `warloader3 launch --profile "Campaign"` for Steam launch options and scripts; tray icon with quick profile switch.
+8. **Profile sharing.** Share a profile as a short code to paste in chat (the export file already carries the Workshop ids), and subscribe to all missing mods of an imported profile in one go (multiplayer).
+9. **Profile compare.** Two profiles side by side: which mods differ, which are in another order.
+10. **Windows polish & Flatpak.** Test matrix for Windows, Flatpak Steam and multiple libraries; signed builds; AUR publication once the repo is public.
 
 ## Nederlands
 
@@ -174,6 +177,10 @@ De **compatibiliteitscontrole** waarschuwt voor:
 Warloader3 schrijft `used_mods.txt` zelf, met een back-up van het vorige bestand, en start het spel zonder de launcher van CA. Daardoor kan niets anders je lijst meer overschrijven.
 
 **Geschiedenis & saves**: elke versie van `used_mods.txt` die Warloader3 verving blijft bewaard; je kunt hem vergelijken met je profiel, terugzetten als profiel of terugschrijven. Voordat het spel start met een andere mod-set maakt Warloader3 een back-up van je nieuwste saves. Bij elke save zie je met welk profiel en hoeveel mods hij gespeeld is, en met één klik maak je een profiel met precies die mods. Draait Steam niet, dan start Warloader3 het eerst.
+
+**Voor je speelt**: *Continue* start het spel direct in je nieuwste save, en waarschuwt als die save met andere mods gespeeld is. Bovenaan de laadvolgorde zie je welke mods sinds je laatste speelsessie zijn bijgewerkt; de crash hunt kan dan alleen die mods verdenken. De **pre-flight check** start het spel met je nieuwe mod-set tot het hoofdmenu en sluit het weer, zodat een crash bij het opstarten opvalt voordat je een campagne laadt.
+
+**Profielen exporteren en importeren**: één profiel of alle profielen als JSON-bestand, of een willekeurige `used_mods.txt`. Op een andere pc zie je welke mods daar nog ontbreken, met een knop naar hun Workshop-pagina.
 
 Installeren op Arch (vanuit een lokale kopie van de repo): `packaging/build-arch-package.sh` en daarna `sudo pacman -U dist/warloader3-*.pkg.tar.zst`. Of het AppImage uit `npm run dist`. Vanaf de broncode: `npm install && npm start`.
 

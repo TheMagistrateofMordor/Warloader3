@@ -1,7 +1,7 @@
 {
   "name": "warloader3",
   "productName": "Warloader3",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Mod manager for Total War: WARHAMMER III with profiles, load order and compatibility checks. Linux (Steam + Proton) first, Windows too.",
   "main": "src/main/main.js",
   "license": "MIT",
