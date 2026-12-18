@@ -16,9 +16,15 @@ Warloader3 reads your installation directly (packs, Workshop folders, Steam's ow
 - Newly installed mods are added to every profile as disabled and marked **NEW**.
 
 **Load order**
-- Drag and drop, *Move to top/bottom*, `Alt+↑/↓`, undo (`Ctrl+Z`).
-- **Auto-sort**: alphabetical (the convention CA's launcher uses: `!` sorts first), with each declared dependency placed directly above the mod that needs it. Disabled and missing mods go to the bottom.
-- **A–Z**: plain alphabetical.
+- **Auto-sort (on by default)** keeps the list in the recommended order after every change:
+  1. alphabetical, the convention mod authors name their packs for (`!` sorts first and wins);
+  2. a patch whose name extends its base mod's name (`…_compat`, `…_patch`, `…_fix`, `…_english`) directly above that base, so the patch wins the files they share;
+  3. every declared dependency directly above the first mod that needs it (the game does that at load time anyway);
+  4. disabled mods alphabetically below the enabled ones, missing packs last.
+- **Your own position per mod**: click the number in front of a mod (or press `Enter`), type a position, done. With auto-sort on the mod is *pinned* (◆) at that position and everything else is sorted around it; leave the field empty to unpin.
+- Keyboard: `Ctrl+↑` / `Ctrl+↓` move the selected mod one place, `↑` / `↓` change the selection, `Space` switches it on/off, `Ctrl+Z` undoes, `Ctrl+S` saves.
+- Drag and drop, *Move to top/bottom*, *Set position…*. With auto-sort on, a dragged mod is pinned where you drop it.
+- **A–Z**: plain alphabetical once (turns auto-sort off for a fully manual order).
 - Shows where the game itself moves a pack. Checked against `logs/modified.log`: the game loads the list in order, but pulls a mod's declared dependencies in front of it.
 - View sorting by name, category, size, update date or problems, without touching the real order.
 
@@ -43,6 +49,11 @@ Warloader3 reads your installation directly (packs, Workshop folders, Steam's ow
 
 **Workshop categories**: titles, tags (Battle, Campaign, Compilation, Graphical, Overhaul, UI, Units, …) and update times come from Steam's public Web API (`ISteamRemoteStorage/GetPublishedFileDetails`, no key, only Workshop ids are sent; cached for 12 h). Filter on category, enabled/disabled, problems, new, recently updated; search by name, pack or id. Mods without Workshop data get a category guessed from their contents (dashed label), and you can set your own categories and notes per mod.
 
+**Crash hunt**
+- **Crash bisect**: finds the mod that crashes the game in about log₂(mods) launches (8–10 for 240 mods). Each round Warloader3 writes a reduced `used_mods.txt`, starts the game, notices when it exits and whether a crash dump was written, and asks *crashed or worked?*. Mods that depend on each other (declared dependencies, patches and their base) are always switched together, because disabling half a pair crashes the game by itself. Optional first round without any mods rules out Proton, drivers and game files; the last round confirms the suspect by starting everything *except* it. Progress survives a restart of Warloader3; your profile is never changed until you choose *Disable in profile*.
+- **Crash reports**: every `crash_report/*.mdmp` decoded: exception (access violation reading/writing/executing), the module and offset, a plain-language hint (*null pointer: usually a mod referencing a database record that does not exist*, *code outside every module: usually a broken hook from a native-code mod*), the mod DLLs loaded at the time, and the mods updated in the 48 hours before.
+- After every launch from Warloader3 you get a note when the game exits, with the crash dump if there is one.
+
 **Launching**
 - **Proton, direct** (Linux default): runs `proton waitforexitandrun Warhammer3.exe used_mods.txt;` with the Proton build and prefix Steam uses for the game (read from `config.vdf` / `compatdata`).
 - **Through Steam**: `steam -applaunch 1142710 used_mods.txt;`, together with a Steam launch option (copy button in Settings) that replaces CA's launcher with `Warhammer3.exe`.
@@ -50,6 +61,7 @@ Warloader3 reads your installation directly (packs, Workshop folders, Steam's ow
 - Before writing, a dialog shows what changes (+/−), which missing packs are left out, and whether another program changed the file since Warloader3 last wrote it. The previous file is backed up (last 20 kept).
 - Refuses to launch while the game is already running.
 
+![Crash hunt](docs/crash-hunt.png)
 ![Issues](docs/issues.png)
 ![Conflicts](docs/conflicts.png)
 
@@ -106,7 +118,7 @@ Warloader3's own data lives in `~/.config/warloader3` (profiles, settings, `used
 
 Ideas for next versions, roughly by value:
 
-1. **Crash bisect.** When the game crashes on start, split the enabled set in half and relaunch, guided, until the culprit is found. Uses `crash_report/*.mdmp`, `logs/no_clean_exit` and the start time against the crash time.
+1. **Narrow down inside a group.** When the bisect ends on a group of mods that depend on each other, bisect further over the group's leaf mods while keeping their dependencies on.
 2. **Continue campaign.** CA's launcher starts saves with `game_startup_mode campaign_load "<save>" ;`. Offer *Continue* with the newest save, and warn when the save was made with a different mod set.
 3. **Save-game safety.** Back up the save folder automatically before launching with a changed mod set.
 4. **Row-level DB conflicts.** Today conflicts are file-level. With RPFM schemas, detect the same primary key in different table files (the silent kind of conflict).
@@ -121,7 +133,11 @@ Ideas for next versions, roughly by value:
 
 ## Nederlands
 
-Warloader3 is een modmanager voor Total War: WARHAMMER III, eerst voor Linux (Steam + Proton) en later ook voor Windows. Hij leest je installatie zelf in: packs, Workshop-mappen, de manifesten van Steam en de logs van het spel. Je ziet per mod de Workshop-naam, categorie, grootte en datum. Met **profielen** bewaar je meerdere mod-sets en wissel je ertussen. De **laadvolgorde** pas je aan met slepen of met automatisch sorteren.
+Warloader3 is een modmanager voor Total War: WARHAMMER III, eerst voor Linux (Steam + Proton) en later ook voor Windows. Hij leest je installatie zelf in: packs, Workshop-mappen, de manifesten van Steam en de logs van het spel. Je ziet per mod de Workshop-naam, categorie, grootte en datum. Met **profielen** bewaar je meerdere mod-sets en wissel je ertussen.
+
+De **laadvolgorde** wordt automatisch gesorteerd: alfabetisch, patches boven hun basismod en afhankelijkheden boven de mods die ze nodig hebben. Klik op het nummer van een mod om zelf een positie in te typen; die mod blijft dan op die plek staan (◆). Met `Ctrl+↑` en `Ctrl+↓` schuif je de geselecteerde mod een plek op.
+
+**Crash hunt** zoekt de mod die het spel laat crashen. Elke ronde zet de helft van de verdachten uit en start het spel; jij zegt of het crashte. Mods die van elkaar afhangen gaan altijd samen aan of uit. Na ongeveer 8 tot 10 starts blijft de dader over. De crashdumps van het spel worden ook uitgelezen: wat voor crash, in welke module en welke mods kort ervoor zijn bijgewerkt.
 
 De **compatibiliteitscontrole** waarschuwt voor:
 - mods die in de lijst staan maar weg zijn (die laten het spel kort na de start crashen);

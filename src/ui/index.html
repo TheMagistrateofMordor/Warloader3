@@ -57,7 +57,8 @@
         <li><button class="nav active" data-view="mods"><span class="num">01</span> Load order <span class="badge" id="navModsCount"></span></button></li>
         <li><button class="nav" data-view="issues"><span class="num">02</span> Issues <span class="badge" id="navIssuesCount"></span></button></li>
         <li><button class="nav" data-view="conflicts"><span class="num">03</span> Conflicts <span class="badge" id="navConflictsCount"></span></button></li>
-        <li><button class="nav" data-view="settings"><span class="num">04</span> Settings</button></li>
+        <li><button class="nav" data-view="crash"><span class="num">04</span> Crash hunt <span class="badge" id="navCrashBadge"></span></button></li>
+        <li><button class="nav" data-view="settings"><span class="num">05</span> Settings</button></li>
       </ul>
 
       <div class="filters" id="filters">
@@ -93,8 +94,11 @@
         </div>
         <div class="toolbar">
           <div class="group">
-            <button class="btn outline sm" id="sortSmartBtn" title="Alphabetical, with every dependency directly above the mod that needs it">Auto-sort</button>
-            <button class="btn ghost sm" id="sortAlphaBtn" title="Plain alphabetical order, like CA's launcher">A–Z</button>
+            <button class="btn outline sm switch" id="autoSortBtn" role="switch" aria-checked="true" title="Keep the load order sorted automatically: alphabetical, patches above their base mod, dependencies above the mods that need them. Mods you give a number keep that position.">
+              <span class="sw"></span> Auto-sort
+            </button>
+            <button class="btn ghost sm" id="sortSmartBtn" title="Sort once now (alphabetical, patches above their base, dependencies above the mods that need them)">Sort now</button>
+            <button class="btn ghost sm" id="sortAlphaBtn" title="Plain alphabetical order, like CA's launcher (turns auto-sort off)">A–Z</button>
             <button class="btn ghost sm" id="undoBtn" title="Undo last change (Ctrl+Z)" disabled>Undo</button>
           </div>
           <div class="group">
@@ -115,6 +119,7 @@
             <button class="btn ghost sm" id="markGoodBtn" title="Remember this set as working; later updates get flagged">Mark as working</button>
           </div>
         </div>
+        <p class="hint"><span>Click a <b>number</b> to type a position</span><span><span class="kbd">Ctrl</span>+<span class="kbd">↑</span>/<span class="kbd">↓</span> move the selected mod</span><span><span class="kbd">↑</span>/<span class="kbd">↓</span> select</span><span><span class="kbd">Space</span> on/off</span><span><span class="kbd">Enter</span> type position</span><span><span class="kbd">Ctrl</span>+<span class="kbd">Z</span> undo</span></p>
         <div class="table-wrap">
           <table class="mods" id="modsTable">
             <thead>
@@ -177,11 +182,26 @@
         <div id="conflictsList" class="conflicts"></div>
       </section>
 
-      <!-- 04 · Settings -->
+      <!-- 04 · Crash hunt -->
+      <section class="view" id="view-crash" hidden>
+        <div class="view-head">
+          <div>
+            <p class="eyebrow">04 · Crash hunt</p>
+            <h1>Find the <span class="serif">traitor.</span></h1>
+          </div>
+          <div class="summary" id="crashSummary"></div>
+        </div>
+        <div id="bisectPanel"></div>
+        <h2 class="section-title">Crash reports <span class="eyebrow" id="crashCount"></span></h2>
+        <p class="lede">Read from the game's <span class="mono">crash_report</span> folder. Native libraries next to Warhammer3.exe that were loaded at the time are listed, as are mods updated in the 48 hours before each crash.</p>
+        <div id="crashList" class="crashes"></div>
+      </section>
+
+      <!-- 05 · Settings -->
       <section class="view" id="view-settings" hidden>
         <div class="view-head">
           <div>
-            <p class="eyebrow">04 · Settings</p>
+            <p class="eyebrow">05 · Settings</p>
             <h1>The <span class="serif">war room.</span></h1>
           </div>
         </div>

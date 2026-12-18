@@ -4,18 +4,9 @@
 // Priority model: the game looks files up pack by pack in load order, and the first pack that has a
 // file wins. So the mod at the TOP of the list has the HIGHEST priority. Mods always beat vanilla.
 
-const { effectiveOrder } = require('./sort');
+const { effectiveOrder, patchBases, norm } = require('./sort');
 
 const IGNORED_FILE = /\.rpfm_reserved$|^settings\.rpfm|^notes\.rpfm/i;
-const PATCH_WORDS = /(compat|patch|submod|sub_mod|addon|add_on|fix|tweak|integration)/i;
-
-function norm(name) {
-  return String(name || '')
-    .toLowerCase()
-    .replace(/\.pack$/, '')
-    .replace(/^[^a-z0-9]+/, '')
-    .replace(/[^a-z0-9]+/g, '_');
-}
 
 function fileKind(f) {
   if (f.startsWith('db/')) return 'db';
@@ -176,21 +167,20 @@ function analyze(scan, order, opts = {}) {
   }
 
   // Patch / compat mods whose base mod is off (name heuristic on top of declared dependencies).
-  const installedNorm = scan.mods.filter((m) => m.pack).map((m) => ({ m, n: norm(m.pack) }));
+  const installedMods = scan.mods.filter((m) => m.pack);
+  const installedByKey = new Map(installedMods.map((m) => [m.key, m]));
+  const bases = patchBases(installedMods.map((m) => m.pack));
   for (const e of enabled) {
-    const n = norm(e.pack);
-    if (!PATCH_WORDS.test(n)) continue;
+    const k = e.pack.toLowerCase();
+    const baseKey = bases.get(k);
+    if (!baseKey || enabledKeys.has(baseKey)) continue;
     const m = resolve(e);
-    const declared = new Set(((m && m.dependencies) || []).map((d) => d.toLowerCase()));
-    for (const { m: base, n: bn } of installedNorm) {
-      if (bn.length < 6 || bn === n || !n.startsWith(bn + '_')) continue;
-      if (enabledKeys.has(base.key) || declared.has(base.key)) continue;
-      add('warn', 'PATCH_WITHOUT_BASE', e.pack, `${e.pack} looks like a patch for ${base.pack}, which is disabled`,
-        'Patches and compatibility packs usually need their base mod to be enabled.', { fix: { action: 'enable', pack: base.pack } });
-    }
+    if (m && (m.dependencies || []).some((d) => d.toLowerCase() === baseKey)) continue; // reported as missing dependency
+    const base = installedByKey.get(baseKey);
+    add('warn', 'PATCH_WITHOUT_BASE', e.pack, `${e.pack} looks like a patch for ${base.pack}, which is disabled`,
+      'Patches and compatibility packs usually need their base mod to be enabled.', { fix: { action: 'enable', pack: base.pack } });
   }
 
-  // DLLs in the game folder that are not part of the game (left behind or installed by script mods).
   const dlls = scan.foreignDlls || [];
   if (dlls.length) {
     add('warn', 'FOREIGN_DLL', 'Game folder', `${dlls.length} DLL${dlls.length > 1 ? 's' : ''} in the game folder ${dlls.length > 1 ? 'are' : 'is'} not part of the game`,

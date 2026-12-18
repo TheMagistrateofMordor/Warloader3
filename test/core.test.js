@@ -137,3 +137,78 @@ test('reconcile keeps order, adds new mods disabled', () => {
   const r = reconcile([{ pack: 'other.pack', enabled: true }, { pack: 'gone.pack', enabled: true }], mods);
   assert.deepEqual(r.map((e) => [e.pack, e.enabled]), [['other.pack', true], ['gone.pack', true], ['!patch.pack', false], ['base.pack', false]]);
 });
+
+const { moveToEnabledPosition, patchBases } = require('../src/core/sort');
+const bisect = require('../src/core/bisect');
+const { summarize } = require('../src/core/minidump');
+
+test('auto-sort: patches above their base, pins keep their place, disabled and missing last', () => {
+  const ms = [
+    { key: 'alpha.pack', pack: 'alpha.pack', dependencies: [] },
+    { key: 'zetaland.pack', pack: 'zetaland.pack', dependencies: [] },
+    { key: 'zetaland_compat_patch.pack', pack: 'zetaland_compat_patch.pack', dependencies: [] },
+    { key: 'mid.pack', pack: 'mid.pack', dependencies: [] },
+  ];
+  const entries = [
+    { pack: 'zetaland.pack', enabled: true },
+    { pack: 'mid.pack', enabled: true, pin: 1 },
+    { pack: 'gone.pack', enabled: true },
+    { pack: 'zetaland_compat_patch.pack', enabled: true },
+    { pack: 'alpha.pack', enabled: false, pin: 2 },
+  ];
+  assert.deepEqual(sortSmart(entries, ms).map((e) => [e.pack, e.pin || 0]), [
+    ['mid.pack', 1], ['zetaland_compat_patch.pack', 0], ['zetaland.pack', 0], ['alpha.pack', 0], ['gone.pack', 0],
+  ]);
+  assert.deepEqual([...patchBases(['!!!3_legendary_guys.pack', '!!!3_legendary_guys_temp-patch.pack'])], [['!!!3_legendary_guys_temp-patch.pack', '!!!3_legendary_guys.pack']]);
+});
+
+test('move to an enabled position skips disabled mods', () => {
+  const list = [{ pack: 'a', enabled: true }, { pack: 'x', enabled: false }, { pack: 'b', enabled: true }, { pack: 'c', enabled: true }];
+  assert.deepEqual(moveToEnabledPosition(list, 3, 1).map((e) => e.pack), ['c', 'a', 'x', 'b']);
+  assert.deepEqual(moveToEnabledPosition(list, 0, 3).map((e) => e.pack), ['x', 'b', 'c', 'a']);
+  assert.deepEqual(moveToEnabledPosition(list, 0, 99).map((e) => e.pack), ['x', 'b', 'c', 'a']);
+});
+
+test('crash bisect finds the culprit and keeps dependency groups together', () => {
+  const ms = [];
+  const entries = [];
+  for (let i = 0; i < 40; i++) {
+    const pack = `mod${String(i).padStart(2, '0')}.pack`;
+    ms.push({ key: pack, pack, dependencies: i === 21 ? ['mod07.pack'] : [] });
+    entries.push({ pack, enabled: true });
+  }
+  let s = bisect.create({ profile: 'p', entries, mods: ms });
+  assert.equal(s.clusters.length, 39); // mod21 + mod07 form one group
+  const culprit = 'mod21.pack';
+  let launches = 0;
+  while (s.phase !== 'done') {
+    const on = bisect.testPacks(s);
+    if (on.includes('mod21.pack')) assert.ok(on.includes('mod07.pack'), 'dependency enabled together');
+    s = bisect.record(s, s.step.kind !== 'vanilla' && on.includes(culprit) ? 'crash' : 'ok');
+    launches++;
+  }
+  assert.equal(s.result.kind, 'found');
+  assert.deepEqual([...bisect.view(s).culpritPacks].sort(), ['mod07.pack', 'mod21.pack']);
+  assert.ok(launches <= 9, `took ${launches} launches`);
+  // undo goes back one answer
+  const u = bisect.undo(s);
+  assert.notEqual(u.phase, 'done');
+  // vanilla crash ends with "not a mod"
+  const v = bisect.record(bisect.create({ profile: 'p', entries, mods: ms }), 'crash');
+  assert.equal(v.result.kind, 'vanilla');
+});
+
+test('minidump summary explains access violations', () => {
+  const dump = {
+    timestamp: 1, modules: [{ base: 0x140000000n, size: 0x1000000, name: 'Warhammer3.exe', path: 'S:\\steamapps\\common\\Total War WARHAMMER III\\Warhammer3.exe' },
+      { base: 0x7ff000000000n, size: 0x10000, name: 'evil_hook.dll', path: 'S:\\steamapps\\common\\Total War WARHAMMER III\\evil_hook.dll' }],
+    exception: { code: 0xc0000005, address: 0x140000100n, params: [0n, 0x70n] },
+  };
+  const s1 = summarize(dump, {});
+  assert.equal(s1.where, 'Warhammer3.exe+0x100');
+  assert.match(s1.detail, /reading NULL\+0x70/);
+  assert.deepEqual(s1.foreignModules, ['evil_hook.dll']);
+  const s2 = summarize({ ...dump, exception: { code: 0xc0000005, address: 0x5000n, params: [8n, 0x5000n] } }, {});
+  assert.ok(s2.outsideModules);
+  assert.match(s2.detail, /executing/);
+});

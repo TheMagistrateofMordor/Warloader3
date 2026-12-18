@@ -321,4 +321,4 @@ function scan({ overrides = {}, cacheFile = null, onProgress = () => {} } = {}) 
   return result;
 }
 
-module.exports = { scan, readModifiedLog, inferCategories, dbTableOf };
+module.exports = { scan, readModifiedLog, inferCategories, dbTableOf, GAME_DLLS };

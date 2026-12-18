@@ -17,6 +17,8 @@ const S = {
   viewSort: 'order',
   selected: null,
   undo: [],
+  autoSort: true,
+  crashes: null,
   issueSev: 'all',
   conflictKind: 'risky',
   conflictSearch: '',
@@ -65,7 +67,8 @@ function fail(err) {
 }
 const modFor = (e) => S.mods.get(keyOf(e.pack)) || null;
 const displayName = (m, e) => (m && m.title) || (e ? e.pack : m.pack).replace(/\.pack$/i, '');
-const isDirty = () => JSON.stringify(S.entries.map(({ pack, enabled }) => [pack, enabled])) !== S.saved;
+const snapshot = (entries, auto) => JSON.stringify([auto, entries.map(({ pack, enabled, pin }) => [pack, enabled, pin || 0])]);
+const isDirty = () => snapshot(S.entries, S.autoSort) !== S.saved;
 
 // ---------- dialog ----------
 function dialog({ title, body, buttons }) {
@@ -111,7 +114,8 @@ function applyState(st, { keepEntries = false } = {}) {
   S.mods = new Map(st.mods.filter((m) => m.pack).map((m) => [m.key, m]));
   if (!keepEntries) {
     S.entries = st.active ? st.active.entries.map((e) => ({ ...e })) : [];
-    S.saved = JSON.stringify((st.active ? st.active.entries : []).map(({ pack, enabled }) => [pack, enabled]));
+    S.autoSort = st.active ? st.active.autoSort !== false : true;
+    S.saved = snapshot(st.active ? st.active.entries : [], S.autoSort);
     S.undo = [];
   }
   renderProfiles();
@@ -120,6 +124,8 @@ function applyState(st, { keepEntries = false } = {}) {
   renderSidebarFoot();
   renderAll();
   refreshAnalysis();
+  renderAutoSort();
+  if (!keepEntries && S.autoSort) resort({ quiet: true });
 }
 
 let analyzeTimer = null;
@@ -140,12 +146,136 @@ function refreshAnalysis() {
   }, 180);
 }
 
-function change(mutator) {
-  S.undo.push(JSON.stringify(S.entries));
+function change(mutator, { sort = true } = {}) {
+  S.undo.push(JSON.stringify({ entries: S.entries, auto: S.autoSort }));
   if (S.undo.length > 100) S.undo.shift();
   mutator();
+  if (sort && S.autoSort) resort();
+  else {
+    renderAll();
+    refreshAnalysis();
+  }
+}
+
+/** Auto-sort the list (enabled first: alphabetical, patches above base, dependencies above dependents; pins kept). */
+let sortSeq = 0;
+async function resort({ quiet = false } = {}) {
+  const seq = ++sortSeq;
+  try {
+    const prevEntries = JSON.parse(JSON.stringify(S.entries));
+    const before = S.entries.map((e) => e.pack).join('\n');
+    const isNew = new Map(S.entries.map((e) => [e.pack, e.isNew]));
+    const sorted = await api(wl.sortEntries, S.entries, 'smart');
+    if (seq !== sortSeq) return;
+    S.entries = sorted.map((e) => ({ ...e, isNew: isNew.get(e.pack) }));
+    if (quiet && before !== S.entries.map((e) => e.pack).join('\n')) {
+      toast('Auto-sort put the load order in the recommended order. Review it, then <b>Save profile</b> (or Undo).');
+      S.undo.push(JSON.stringify({ entries: prevEntries, auto: S.autoSort }));
+    }
+  } catch (e) {
+    fail(e);
+  }
   renderAll();
   refreshAnalysis();
+}
+
+function renderAutoSort() {
+  const b = $('#autoSortBtn');
+  b.classList.toggle('on', S.autoSort);
+  b.setAttribute('aria-checked', String(S.autoSort));
+  $('#sortSmartBtn').hidden = S.autoSort;
+}
+
+/** Position (1-based) of an entry among the enabled mods. */
+function enabledPosition(key) {
+  let n = 0;
+  for (const e of S.entries) {
+    if (!e.enabled) continue;
+    n++;
+    if (keyOf(e.pack) === key) return n;
+  }
+  return 0;
+}
+
+/** Move entry `from` so it becomes the n-th enabled mod. */
+function moveToEnabledPosition(list, from, n) {
+  const out = [...list];
+  const [item] = out.splice(from, 1);
+  const idxs = out.map((e, i) => (e.enabled ? i : -1)).filter((i) => i >= 0);
+  let at;
+  if (!idxs.length) at = 0;
+  else if (n <= 1) at = idxs[0];
+  else if (n > idxs.length) at = idxs[idxs.length - 1] + 1;
+  else at = idxs[n - 1];
+  out.splice(at, 0, item);
+  return out;
+}
+
+/** Put a mod at load-order position n. With auto-sort on the position is pinned. */
+function placeAt(key, n) {
+  const i = S.entries.findIndex((e) => keyOf(e.pack) === key);
+  if (i < 0 || !S.entries[i].enabled) return;
+  const total = S.entries.filter((e) => e.enabled).length;
+  n = Math.max(1, Math.min(total, Math.round(n)));
+  change(() => {
+    if (S.autoSort) S.entries[i] = { ...S.entries[i], pin: n };
+    else S.entries = moveToEnabledPosition(S.entries, i, n);
+  });
+}
+
+function unpin(key) {
+  const i = S.entries.findIndex((e) => keyOf(e.pack) === key);
+  if (i < 0 || !S.entries[i].pin) return;
+  change(() => { S.entries[i] = { ...S.entries[i] }; delete S.entries[i].pin; });
+}
+
+/** Ctrl+↑ / Ctrl+↓: move the selected mod one place among the enabled mods. */
+function nudge(key, dir) {
+  const i = S.entries.findIndex((e) => keyOf(e.pack) === key);
+  if (i < 0) return;
+  const e = S.entries[i];
+  if (!e.enabled) {
+    if (S.autoSort) { toast('Disabled mods are kept in alphabetical order. Enable the mod to move it.'); return; }
+    const j = i + dir;
+    if (j < 0 || j >= S.entries.length) return;
+    change(() => { [S.entries[i], S.entries[j]] = [S.entries[j], S.entries[i]]; });
+    return;
+  }
+  const pos = enabledPosition(key);
+  const total = S.entries.filter((x) => x.enabled).length;
+  const target = pos + dir;
+  if (target < 1 || target > total) return;
+  placeAt(key, target);
+}
+
+function startNumberEdit(td, key) {
+  if (td.querySelector('input')) return;
+  const e = S.entries.find((x) => keyOf(x.pack) === key);
+  if (!e || !e.enabled) return;
+  const pos = enabledPosition(key);
+  td.innerHTML = `<input type="number" min="1" value="${pos}" aria-label="Load order position for ${esc(e.pack)}">`;
+  const input = td.querySelector('input');
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = (apply) => {
+    if (done) return;
+    done = true;
+    const v = input.value.trim();
+    if (apply && v === '' && e.pin) unpin(key);
+    else if (apply && v !== '' && Number(v) !== pos) placeAt(key, Number(v));
+    else if (apply && v !== '' && S.autoSort && !e.pin) placeAt(key, Number(v));
+    else renderMods();
+    const tr = $(`#modsBody tr[data-key="${CSS.escape(key)}"]`);
+    if (tr) tr.focus();
+  };
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') { ev.preventDefault(); finish(true); }
+    else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
+    ev.stopPropagation();
+  });
+  input.addEventListener('blur', () => finish(true));
+  input.addEventListener('click', (ev) => ev.stopPropagation());
 }
 
 // ---------- top bar ----------
@@ -262,9 +392,9 @@ function renderMods() {
       const eff = effIndex.get(k);
       const moved = e.enabled && eff && pos && eff < pos; // the game pulls this pack forward for a mod that needs it
       const cats = (m && m.categories) || [];
-      return `<tr data-i="${i}" draggable="${draggable}" class="${e.enabled ? '' : 'off'} ${m ? '' : 'missing'} ${S.selected === k ? 'selected' : ''}">
+      return `<tr data-i="${i}" data-key="${esc(k)}" tabindex="-1" draggable="${draggable}" class="${e.enabled ? '' : 'off'} ${m ? '' : 'missing'} ${S.selected === k ? 'selected' : ''}">
         <td class="handle" title="Drag to reorder">⋮⋮</td>
-        <td class="num-cell">${e.enabled ? pos : '·'}${moved ? `<span class="eff" title="The game loads this pack earlier, at position ${eff}, because a mod above it declares it as a dependency">↑ ${eff}</span>` : ''}</td>
+        <td class="num-cell" ${e.enabled ? `data-num="${esc(k)}" title="Click to type a position${e.pin ? ` (pinned at ${e.pin}; empty = unpin)` : ''}"` : ''}><span class="numv">${e.enabled ? pos : '·'}</span>${e.pin ? '<span class="pin" title="Pinned: auto-sort keeps this position">◆</span>' : ''}${moved ? `<span class="eff" title="The game loads this pack earlier, at position ${eff}, because a mod above it declares it as a dependency">↑ ${eff}</span>` : ''}</td>
         <td><button class="toggle ${e.enabled ? 'on' : ''}" data-toggle="${i}" aria-label="${e.enabled ? 'Disable' : 'Enable'} ${esc(e.pack)}" aria-pressed="${e.enabled}"></button></td>
         <td>${thumbFor(m)}</td>
         <td><span class="name-main">${esc(displayName(m, e))}${e.isNew ? '<span class="tag-new">NEW</span>' : ''}</span><span class="name-sub">${esc(e.pack)}${m && m.source === 'data' ? ' · data/' : ''}</span></td>
@@ -299,6 +429,10 @@ function renderNavCounts() {
     else if (c.warn) b.classList.add('warn');
   }
   $('#navConflictsCount').textContent = S.analysis ? `${S.analysis.conflicts.length}` : '';
+  const cb = $('#navCrashBadge');
+  const running = S.state && S.state.bisect && S.state.bisect.phase !== 'done';
+  cb.className = running ? 'badge warn' : 'badge';
+  cb.textContent = running ? '●' : '';
 }
 
 // ---------- drag & drop ----------
@@ -323,7 +457,7 @@ function setupDrag() {
     const tr = ev.target.closest('tr');
     $$('#modsBody tr').forEach((r) => r.classList.remove('drop-before', 'drop-after'));
     if (!tr) return;
-    const after = ev.offsetY > tr.offsetHeight / 2 || ev.clientY > tr.getBoundingClientRect().top + tr.offsetHeight / 2;
+    const after = ev.clientY > tr.getBoundingClientRect().top + tr.offsetHeight / 2;
     tr.classList.add(after ? 'drop-after' : 'drop-before');
     // autoscroll near edges
     const main = $('#main');
@@ -343,11 +477,14 @@ function setupDrag() {
 
 function moveEntry(from, to, after) {
   if (from === to) return;
+  const key = keyOf(S.entries[from].pack);
   change(() => {
     const [item] = S.entries.splice(from, 1);
     let idx = to > from ? to - 1 : to;
     if (after) idx += 1;
     S.entries.splice(idx, 0, item);
+    // With auto-sort on, a dragged mod keeps the place it was dropped at.
+    if (S.autoSort && item.enabled) item.pin = enabledPosition(key);
   });
 }
 
@@ -382,8 +519,8 @@ function renderDetail() {
     </div>
     <div class="actions">
       <button class="btn ${e.enabled ? 'outline' : 'primary'} sm" data-d="toggle">${e.enabled ? 'Disable' : 'Enable'}</button>
-      <button class="btn ghost sm" data-d="top">Move to top</button>
-      <button class="btn ghost sm" data-d="bottom">Move to bottom</button>
+      ${e.enabled ? '<button class="btn ghost sm" data-d="top">Move to top</button><button class="btn ghost sm" data-d="bottom">Move to bottom</button><button class="btn ghost sm" data-d="pos">Set position…</button>' : ''}
+      ${e.pin && S.autoSort ? `<button class="btn ghost sm" data-d="unpin" title="Let auto-sort decide the position again">Unpin #${e.pin}</button>` : ''}
       ${e.workshopId ? '<button class="btn ghost sm" data-d="ws">Workshop page ↗</button>' : ''}
       ${m ? '<button class="btn ghost sm" data-d="folder">Open folder</button>' : ''}
     </div>
@@ -412,9 +549,14 @@ function renderDetail() {
     const i = S.entries.findIndex((x) => keyOf(x.pack) === S.selected);
     const act = b.dataset.d;
     try {
-      if (act === 'toggle') change(() => { S.entries[i].enabled = !S.entries[i].enabled; });
-      else if (act === 'top') change(() => S.entries.unshift(...S.entries.splice(i, 1)));
-      else if (act === 'bottom') change(() => S.entries.push(...S.entries.splice(i, 1)));
+      if (act === 'toggle') change(() => { S.entries[i].enabled = !S.entries[i].enabled; if (!S.entries[i].enabled) delete S.entries[i].pin; });
+      else if (act === 'top') placeAt(S.selected, 1);
+      else if (act === 'bottom') placeAt(S.selected, S.entries.filter((x) => x.enabled).length);
+      else if (act === 'unpin') unpin(S.selected);
+      else if (act === 'pos') {
+        const v = await prompt('Load order position', `Position for ${S.entries[i].pack} (1 = top, highest priority)`, String(enabledPosition(S.selected)));
+        if (v && Number(v) > 0) placeAt(S.selected, Number(v));
+      }
       else if (act === 'ws') await api(wl.openWorkshop, S.entries[i].workshopId);
       else if (act === 'folder') await api(wl.openPath, modFor(S.entries[i]).dir);
       renderDetail();
@@ -651,10 +793,22 @@ async function confirmWrite(preview, launching) {
 
 async function launch() {
   try {
+    const b = S.state.bisect;
+    if (b && b.phase !== 'done') {
+      const go = await dialog({
+        title: 'Crash bisect <span class="serif">running</span>',
+        body: '<p>A crash bisect is in progress. A normal launch writes your full profile to used_mods.txt. Use <b>Launch test</b> on the Crash hunt page to continue the bisect.</p>',
+        buttons: [{ label: 'Cancel', value: null }, { label: 'Go to Crash hunt', kind: 'outline', value: 'hunt' }, { label: 'Launch normally', kind: 'primary', value: 'go' }],
+      });
+      if (go === 'hunt') { showView('crash'); return; }
+      if (go !== 'go') return;
+    }
     const preview = await api(wl.previewUsedMods, S.entries);
     const choice = await confirmWrite(preview, true);
     if (!choice) return;
     const name = S.state.active && S.state.active.name;
+    await api(wl.saveProfile, name, S.entries, { autoSort: S.autoSort });
+    S.state.active.autoSort = S.autoSort;
     if (choice === 'write') {
       const r = await api(wl.writeUsedMods, name, S.entries);
       markSaved();
@@ -673,7 +827,7 @@ async function launch() {
 }
 
 function markSaved() {
-  S.saved = JSON.stringify(S.entries.map(({ pack, enabled }) => [pack, enabled]));
+  S.saved = snapshot(S.entries, S.autoSort);
   S.entries.forEach((e) => delete e.isNew);
   renderTopStatus();
   renderMods();
@@ -682,7 +836,8 @@ function markSaved() {
 async function saveProfile() {
   try {
     const name = S.state.active.name;
-    await api(wl.saveProfile, name, S.entries);
+    await api(wl.saveProfile, name, S.entries, { autoSort: S.autoSort });
+    S.state.active.autoSort = S.autoSort;
     markSaved();
     toast(`Profile <b>${esc(name)}</b> saved.`);
   } catch (e) { fail(e); }
@@ -714,7 +869,7 @@ async function profileAction(act) {
     } else if (act === 'rename') {
       const name = await prompt('Rename profile', 'New name', active);
       if (!name || name === active) return;
-      if (isDirty()) await api(wl.saveProfile, active, S.entries);
+      if (isDirty()) await api(wl.saveProfile, active, S.entries, { autoSort: S.autoSort });
       applyState(await api(wl.renameProfile, active, name));
     } else if (act === 'delete') {
       const ok = await dialog({
@@ -735,6 +890,238 @@ async function profileAction(act) {
   } catch (e) { fail(e); }
 }
 
+// ---------- crash hunt ----------
+const fmtTime = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '—');
+const fmtDur = (ms) => (ms < 90000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`);
+const MODE_HINT = {
+  startup: 'Start the game and wait until the main menu is up and stays responsive.',
+  campaign: 'Start the game, load your campaign (or start a new one) and play until the point where it used to crash.',
+};
+
+async function loadCrashes(force = false) {
+  if (S.crashes && !force) return;
+  try { S.crashes = await api(wl.listCrashes); } catch (e) { S.crashes = []; fail(e); }
+}
+
+function recentlyUpdatedBefore(ms) {
+  const from = ms / 1000 - 48 * 3600;
+  return S.state.mods
+    .filter((m) => m.pack && m.timeUpdated && m.timeUpdated >= from && m.timeUpdated <= ms / 1000)
+    .map((m) => m.pack);
+}
+
+async function renderCrash() {
+  await loadCrashes();
+  renderBisect();
+  const list = S.crashes || [];
+  const week = list.filter((c) => Date.now() - c.mtime < 7 * 86400000).length;
+  $('#crashSummary').innerHTML = `
+    <div class="stat"><span class="eyebrow">Dumps</span><b>${list.length}</b></div>
+    <div class="stat"><span class="eyebrow">Last 7 days</span><b style="color:${week ? 'var(--err)' : 'inherit'}">${week}</b></div>`;
+  $('#crashCount').textContent = list.length ? `${list.length}` : '';
+  $('#crashList').innerHTML = list.length
+    ? list.map((c) => {
+      const upd = recentlyUpdatedBefore(c.mtime);
+      return `<div class="crash-item">
+        <div class="when">${esc(fmtTime(c.mtime))}<br><span class="muted">${esc(fmtAgo(c.mtime))}</span></div>
+        <div>
+          <div class="what">${esc(c.kind)}${c.where ? ` <span class="mono muted">at ${esc(c.where)}</span>` : ''}</div>
+          ${c.detail ? `<div class="d">${esc(c.detail)}</div>` : ''}
+          ${c.foreignModules && c.foreignModules.length ? `<div class="mods">Mod libraries loaded: <b>${c.foreignModules.map(esc).join(', ')}</b></div>` : ''}
+          ${upd.length ? `<div class="mods">Updated in the 48 h before: <b>${upd.slice(0, 8).map(esc).join(', ')}${upd.length > 8 ? ` +${upd.length - 8}` : ''}</b></div>` : ''}
+        </div>
+      </div>`;
+    }).join('')
+    : '<div class="ok-banner"><h2>No crash <span class="serif">reports.</span></h2><p>The game has not written any crash dumps.</p></div>';
+}
+
+function bisectMeter(b) {
+  const total = b.totalCount || 1;
+  const cleared = (b.clearedCount / total) * 100;
+  const suspect = (b.suspectCount / total) * 100;
+  return `<div class="meter" title="${b.clearedCount} cleared · ${b.suspectCount} suspects"><div class="cleared" style="width:${cleared}%"></div><div class="suspect" style="left:${cleared}%;width:${suspect}%"></div></div>`;
+}
+
+function renderBisect() {
+  const b = S.state.bisect;
+  const panel = $('#bisectPanel');
+  const badge = $('#navCrashBadge');
+  badge.className = 'badge';
+  badge.textContent = '';
+  if (b && b.phase !== 'done') { badge.textContent = '●'; badge.classList.add('warn'); }
+
+  if (!b) {
+    const enabled = S.entries.filter((e) => e.enabled && modFor(e)).length;
+    panel.innerHTML = `<div class="bisect">
+      <p class="eyebrow">Crash bisect</p>
+      <h2>Which mod <span class="serif">crashes</span> the game?</h2>
+      <p>Warloader3 switches half of the suspects off, you start the game and say whether it crashed. After about ${Math.ceil(Math.log2(Math.max(2, enabled))) + 2} launches the culprit is left. Mods that depend on each other (declared dependencies, patches and their base mod) are always tested together, because switching off half a pair crashes the game by itself.</p>
+      <p>Each round writes a reduced <span class="mono">used_mods.txt</span>. Your profile <b>${esc(S.state.active ? S.state.active.name : '')}</b> (${enabled} enabled mods) is not changed; at the end you choose whether to write it back.</p>
+      <div class="opts">
+        <label class="check"><input type="radio" name="bmode" value="startup" checked> Crash at start-up / main menu</label>
+        <label class="check"><input type="radio" name="bmode" value="campaign"> Crash while loading or playing the campaign</label>
+      </div>
+      <label class="check"><input type="checkbox" id="bVanilla" checked> First check that the game works without any mods (one extra launch)</label>
+      <div class="row"><button class="btn primary" id="bStart">Start crash bisect <span class="arrow">↗</span></button></div>
+    </div>`;
+    $('#bStart').onclick = startBisect;
+    return;
+  }
+
+  const history = b.history.length
+    ? `<ul class="steps">${b.history.map((h, i) => `<li><span>Round ${i + 1}</span><span>${h.kind === 'vanilla' ? 'No mods' : h.kind === 'verify' ? `Everything except the suspect (${h.tested} mods)` : `${h.tested} mods enabled`}${h.crash ? ` <span class="muted">· ${esc(h.crash.kind)}${h.crash.where ? ' at ' + esc(h.crash.where) : ''}</span>` : ''}</span><span class="${h.outcome}">${h.outcome === 'crash' ? 'Crashed' : 'Worked'}</span></li>`).join('')}</ul>`
+    : '';
+
+  if (b.phase === 'done') {
+    const r = b.result || {};
+    const culprit = b.culpritPacks || [];
+    panel.innerHTML = `<div class="bisect">
+      <p class="eyebrow">Crash bisect · finished after ${b.history.length} launch${b.history.length === 1 ? '' : 'es'}</p>
+      <div class="result ${r.kind === 'found' ? 'found' : ''}">
+        <h2>${r.kind === 'found' ? 'Found the <span class="serif">traitor.</span>' : r.kind === 'vanilla' ? 'Not a <span class="serif">mod.</span>' : r.kind === 'unsure' ? 'A <span class="serif">suspect,</span> not the only one.' : 'No single <span class="serif">culprit.</span>'}</h2>
+        <p>${esc(r.reason || '')}</p>
+      </div>
+      ${culprit.length ? `<div><p class="eyebrow">${culprit.length > 1 ? 'These mods belong together (dependencies / patches)' : 'The mod'}</p><div class="packlist">${culprit.map((p) => `${esc(p)}${S.mods.get(keyOf(p)) && S.mods.get(keyOf(p)).title ? ` <span class="muted">· ${esc(S.mods.get(keyOf(p)).title)}</span>` : ''}`).join('<br>')}</div></div>` : ''}
+      <div class="row">
+        ${culprit.length ? '<button class="btn primary" id="bDisable">Disable in profile</button>' : ''}
+        <button class="btn outline" id="bFinishRestore">Finish and write my profile to used_mods.txt</button>
+        <button class="btn ghost" id="bFinish">Finish without writing</button>
+        <button class="btn ghost" id="bUndo">Undo last answer</button>
+      </div>
+      ${history}
+    </div>`;
+    const d = $('#bDisable');
+    if (d) d.onclick = async () => {
+      try {
+        const st = await api(wl.bisectDisableCulprit);
+        applyState(st);
+        toast(`Disabled ${culprit.length} mod${culprit.length > 1 ? 's' : ''} in <b>${esc(b.profile)}</b>.`);
+      } catch (e) { fail(e); }
+    };
+    $('#bFinishRestore').onclick = () => stopBisect(true);
+    $('#bFinish').onclick = () => stopBisect(false);
+    $('#bUndo').onclick = bisectUndo;
+    return;
+  }
+
+  const step = b.step || {};
+  const round = b.history.length + 1;
+  const what = step.kind === 'vanilla'
+    ? 'This round starts the game <b>without any mods</b>, to rule out Proton, drivers and the game files.'
+    : step.kind === 'verify'
+      ? `One suspect group is left. This round enables <b>everything except that group</b> (${b.testPacks.length} mods) to confirm it.`
+      : `This round enables <b>${b.testPacks.length}</b> of your ${b.totalCount} mods: the ${b.clearedCount} already cleared plus half of the ${b.suspectCount} suspects.`;
+  panel.innerHTML = `<div class="bisect">
+    <p class="eyebrow">Crash bisect · round ${round} · about ${b.stepsLeft} launch${b.stepsLeft === 1 ? '' : 'es'} to go</p>
+    <h2>${b.suspectCount} <span class="serif">suspects</span> left.</h2>
+    ${bisectMeter(b)}
+    <p>${what} ${esc(MODE_HINT[b.mode] || '')}</p>
+    <details><summary class="muted" style="cursor:pointer">Mods in this test (${b.testPacks.length})</summary><div class="packlist">${b.testPacks.map(esc).join('<br>') || '<span class="muted">none</span>'}</div></details>
+    <div class="row">
+      <button class="btn primary" id="bLaunch">Launch test ${round} <span class="arrow">↗</span></button>
+      <button class="btn ghost" id="bWrite" title="Write the reduced used_mods.txt and start the game yourself">Only write used_mods.txt</button>
+    </div>
+    <div class="row">
+      <span class="muted">Then tell Warloader3 what happened:</span>
+      <button class="btn danger" id="bCrash">It crashed</button>
+      <button class="btn outline" id="bOk">It worked</button>
+      <button class="btn ghost" id="bUndo" ${b.history.length ? '' : 'disabled'}>Undo last answer</button>
+      <button class="btn ghost" id="bStop">Stop bisect</button>
+    </div>
+    ${history}
+  </div>`;
+  $('#bLaunch').onclick = bisectLaunch;
+  $('#bWrite').onclick = async () => {
+    try {
+      const r = await api(wl.bisectWrite);
+      toast(`Wrote ${r.written.count} mods to used_mods.txt for round ${round}. Start the game, then answer below.`);
+    } catch (e) { fail(e); }
+  };
+  $('#bCrash').onclick = () => bisectRecord('crash');
+  $('#bOk').onclick = () => bisectRecord('ok');
+  $('#bUndo').onclick = bisectUndo;
+  $('#bStop').onclick = async () => {
+    const r = await dialog({
+      title: 'Stop the <span class="serif">bisect?</span>',
+      body: '<p>The progress is discarded. Write your full profile back to used_mods.txt?</p>',
+      buttons: [{ label: 'Cancel', value: null }, { label: 'Stop, leave the file', kind: 'outline', value: 'leave' }, { label: 'Stop and write profile', kind: 'primary', value: 'restore' }],
+    });
+    if (r) stopBisect(r === 'restore');
+  };
+}
+
+async function startBisect() {
+  try {
+    const name = S.state.active.name;
+    const mode = ($('input[name="bmode"]:checked') || {}).value || 'startup';
+    S.state.bisect = await api(wl.bisectStart, name, S.entries, { vanillaCheck: $('#bVanilla').checked, mode });
+    markSaved();
+    renderBisect();
+    toast(`Crash bisect started with ${S.state.bisect.totalCount} mods in ${S.state.bisect.clusters.length} groups.`);
+  } catch (e) { fail(e); }
+}
+
+async function bisectLaunch() {
+  try {
+    const r = await api(wl.bisectLaunch);
+    S.state.bisect = r.bisect;
+    const l = r.launch;
+    toast(l.dryRun
+      ? `Dry run: wrote ${r.written.count} mods; would start <span class="mono">${esc([l.cmd, ...l.args].join(' '))}</span>`
+      : `Round ${r.bisect.history.length + 1}: starting the game with ${r.written.count} mods. Warloader3 notices when it exits.`);
+  } catch (e) { fail(e); }
+}
+
+async function bisectRecord(outcome, info) {
+  try {
+    S.state.bisect = await api(wl.bisectRecord, outcome, info || null);
+    renderBisect();
+    const b = S.state.bisect;
+    if (b.phase === 'done') toast('Crash bisect finished. See the result.');
+  } catch (e) { fail(e); }
+}
+
+async function bisectUndo() {
+  try {
+    S.state.bisect = await api(wl.bisectUndo);
+    renderBisect();
+  } catch (e) { fail(e); }
+}
+
+async function stopBisect(restore) {
+  try {
+    const r = await api(wl.bisectStop, { restore });
+    S.state.bisect = null;
+    renderBisect();
+    toast(restore && r.written ? `Bisect closed. Wrote your profile (${r.written.count} mods) to used_mods.txt.` : 'Bisect closed. used_mods.txt was left as it is.');
+  } catch (e) { fail(e); }
+}
+
+/** Called when the game process ends after a launch from Warloader3. */
+async function onGameExited(ev) {
+  S.crashes = null;
+  const crash = ev.crash;
+  const dur = ev.started ? fmtDur(ev.durationMs) : null;
+  const desc = !ev.started
+    ? 'The game did not start (no Warhammer3.exe process seen within two minutes).'
+    : crash
+      ? `The game ran for ${dur} and wrote a crash dump: <b>${esc(crash.kind)}</b>${crash.where ? ` at <span class="mono">${esc(crash.where)}</span>` : ''}${crash.detail ? `, ${esc(crash.detail)}` : ''}.`
+      : `The game exited after ${dur} without a crash dump${ev.noCleanExit ? ', but it did not shut down cleanly' : ''}.`;
+  if (S.view === 'crash') renderCrash();
+  const b = S.state.bisect;
+  if (ev.bisect && b && b.phase !== 'done') {
+    const r = await dialog({
+      title: `Round ${b.history.length + 1}: <span class="serif">verdict?</span>`,
+      body: `<p>${desc}</p><p class="muted">${crash || ev.noCleanExit ? 'That looks like a crash.' : 'If you closed the game yourself after checking, it worked.'}</p>`,
+      buttons: [{ label: 'Decide later', value: null }, { label: 'It worked', kind: 'outline', value: 'ok' }, { label: 'It crashed', kind: 'danger', value: 'crash' }],
+    });
+    if (r) await bisectRecord(r, { crash, durationMs: ev.durationMs });
+    showView('crash');
+    return;
+  }
+  toast(`Warhammer III exited. ${desc}${crash ? ' <a href="#" data-goto="crash">Crash hunt →</a>' : ''}`, crash ? 'error' : '');
+}
+
 // ---------- views ----------
 function showView(v) {
   S.view = v;
@@ -745,6 +1132,7 @@ function showView(v) {
   else if (S.selected) renderDetail();
   renderAll();
   if (v === 'settings') renderSettings();
+  if (v === 'crash') renderCrash();
   $('#main').scrollTop = 0;
 }
 
@@ -756,6 +1144,7 @@ function renderAll() {
     if (S.selected && !$('#detail').hidden) renderDetail();
   } else if (S.view === 'issues') renderIssues();
   else if (S.view === 'conflicts') renderConflicts();
+  else if (S.view === 'crash') renderBisect();
 }
 
 async function rescan(opts = {}) {
@@ -785,6 +1174,12 @@ function wire() {
     $('#loadingLabel').textContent = p.label === 'done' ? 'Checking compatibility…' : p.label;
   });
   $$('.nav').forEach((b) => (b.onclick = () => showView(b.dataset.view)));
+  wl.onGameExited(onGameExited);
+  wl.onGameStarted(() => toast('Warhammer III is running.'));
+  $('#toasts').addEventListener('click', (ev) => {
+    const a = ev.target.closest('[data-goto]');
+    if (a) { ev.preventDefault(); showView(a.dataset.goto); }
+  });
   $('#search').oninput = (ev) => { S.search = ev.target.value; renderMods(); };
   $('#statusFilters').onclick = (ev) => {
     const b = ev.target.closest('[data-status]');
@@ -807,7 +1202,13 @@ function wire() {
     const t = ev.target.closest('[data-toggle]');
     if (t) {
       const i = Number(t.dataset.toggle);
-      change(() => { S.entries[i].enabled = !S.entries[i].enabled; });
+      change(() => { S.entries[i].enabled = !S.entries[i].enabled; if (!S.entries[i].enabled) delete S.entries[i].pin; });
+      return;
+    }
+    const num = ev.target.closest('[data-num]');
+    if (num && S.viewSort === 'order') {
+      S.selected = num.dataset.num;
+      startNumberEdit(num, num.dataset.num);
       return;
     }
     const ws = ev.target.closest('[data-ws]');
@@ -821,17 +1222,28 @@ function wire() {
   });
   setupDrag();
 
+  $('#autoSortBtn').onclick = () => {
+    change(() => { S.autoSort = !S.autoSort; }, { sort: true });
+    renderAutoSort();
+    toast(S.autoSort
+      ? 'Auto-sort on: alphabetical, patches above their base mod, dependencies above the mods that need them. Mods you give a number (◆) keep their place.'
+      : 'Auto-sort off: the order is fully manual.');
+  };
   $('#sortSmartBtn').onclick = async () => {
     try {
       const sorted = await api(wl.sortEntries, S.entries, 'smart');
-      change(() => { S.entries = sorted.map((e) => ({ ...e, isNew: S.entries.find((x) => x.pack === e.pack)?.isNew })); });
-      toast('Sorted: enabled mods alphabetically, each dependency directly above the mod that needs it. Disabled and missing mods at the bottom.');
+      change(() => { S.entries = sorted.map((e) => ({ ...e, isNew: S.entries.find((x) => x.pack === e.pack)?.isNew })); }, { sort: false });
+      toast('Sorted once: alphabetical, patches above their base mod, dependencies above the mods that need them.');
     } catch (e) { fail(e); }
   };
   $('#sortAlphaBtn').onclick = async () => {
     try {
       const sorted = await api(wl.sortEntries, S.entries, 'alpha');
-      change(() => { S.entries = sorted.map((e) => ({ ...e, isNew: S.entries.find((x) => x.pack === e.pack)?.isNew })); });
+      change(() => {
+        S.autoSort = false;
+        S.entries = sorted.map((e) => ({ ...e, pin: undefined, isNew: S.entries.find((x) => x.pack === e.pack)?.isNew }));
+      }, { sort: false });
+      renderAutoSort();
     } catch (e) { fail(e); }
   };
   $('#undoBtn').onclick = undo;
@@ -904,15 +1316,26 @@ function wire() {
     else if ((ev.ctrlKey || ev.metaKey) && ev.key === 'z' && !typing) { ev.preventDefault(); undo(); }
     else if ((ev.ctrlKey || ev.metaKey) && ev.key === 'f') { ev.preventDefault(); showView('mods'); $('#search').focus(); }
     else if (ev.key === 'F5') { ev.preventDefault(); rescan(); }
-    else if (!typing && S.view === 'mods' && S.selected && S.viewSort === 'order' && ev.altKey && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
+    else if (!typing && S.view === 'mods' && S.selected && (ev.ctrlKey || ev.metaKey || ev.altKey) && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
       ev.preventDefault();
-      const i = S.entries.findIndex((e) => keyOf(e.pack) === S.selected);
-      const j = ev.key === 'ArrowUp' ? i - 1 : i + 1;
-      if (j >= 0 && j < S.entries.length) change(() => { [S.entries[i], S.entries[j]] = [S.entries[j], S.entries[i]]; });
+      if (S.viewSort !== 'order') { toast('Switch the view to <b>Load order</b> to move mods.'); return; }
+      nudge(S.selected, ev.key === 'ArrowUp' ? -1 : 1);
+    } else if (!typing && S.view === 'mods' && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
+      // plain arrows: move the selection through the visible rows
+      ev.preventDefault();
+      const rows = $$('#modsBody tr');
+      if (!rows.length) return;
+      let idx = rows.findIndex((r) => r.dataset.key === S.selected);
+      idx = idx < 0 ? 0 : Math.max(0, Math.min(rows.length - 1, idx + (ev.key === 'ArrowUp' ? -1 : 1)));
+      openDetail(rows[idx].dataset.key);
     } else if (!typing && S.view === 'mods' && S.selected && ev.key === ' ') {
       ev.preventDefault();
       const i = S.entries.findIndex((e) => keyOf(e.pack) === S.selected);
-      change(() => { S.entries[i].enabled = !S.entries[i].enabled; });
+      change(() => { S.entries[i].enabled = !S.entries[i].enabled; if (!S.entries[i].enabled) delete S.entries[i].pin; });
+    } else if (!typing && S.view === 'mods' && S.selected && (ev.key === 'Enter' || ev.key === 'F2')) {
+      ev.preventDefault();
+      const td = $(`#modsBody tr[data-key="${CSS.escape(S.selected)}"] .num-cell`);
+      if (td) startNumberEdit(td, S.selected);
     }
   });
 }
@@ -920,7 +1343,10 @@ function wire() {
 function undo() {
   const prev = S.undo.pop();
   if (!prev) return;
-  S.entries = JSON.parse(prev);
+  const st = JSON.parse(prev);
+  S.entries = st.entries;
+  S.autoSort = st.auto;
+  renderAutoSort();
   renderAll();
   refreshAnalysis();
 }
@@ -934,5 +1360,5 @@ function setShown(on) {
 wire();
 rescan().then(() => {
   const v = location.hash.replace('#', '');
-  if (['mods', 'issues', 'conflicts', 'settings'].includes(v)) showView(v);
+  if (['mods', 'issues', 'conflicts', 'crash', 'settings'].includes(v)) showView(v);
 });

@@ -52,7 +52,7 @@ class Store {
   upsertProfile(name, entries, extra = {}) {
     const clean = String(name || '').trim();
     if (!clean) throw new Error('Profile name is empty');
-    const prev = this.state.profiles[clean] || { createdAt: Date.now(), knownGood: null };
+    const prev = this.state.profiles[clean] || { createdAt: Date.now(), knownGood: null, autoSort: true };
     this.state.profiles[clean] = { ...prev, ...extra, entries: normalizeEntries(entries), updatedAt: Date.now() };
     if (!this.state.activeProfile) this.state.activeProfile = clean;
     this.save();
@@ -88,6 +88,11 @@ class Store {
     this.save();
   }
 
+  setBisect(b) {
+    this.state.bisect = b;
+    this.save();
+  }
+
   setModMeta(key, patch) {
     this.state.modMeta[key] = { ...(this.state.modMeta[key] || {}), ...patch };
     this.save();
@@ -102,7 +107,9 @@ function normalizeEntries(entries) {
     const k = e.pack.toLowerCase();
     if (seen.has(k)) continue;
     seen.add(k);
-    out.push({ pack: e.pack, enabled: !!e.enabled, workshopId: e.workshopId || null });
+    const o = { pack: e.pack, enabled: !!e.enabled, workshopId: e.workshopId || null };
+    if (e.enabled && Number(e.pin) > 0) o.pin = Math.floor(Number(e.pin));
+    out.push(o);
   }
   return out;
 }

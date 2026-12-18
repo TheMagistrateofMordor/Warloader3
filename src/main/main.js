@@ -12,6 +12,8 @@ const { buildUsedMods, readUsedMods, writeUsedMods } = require('../core/usedmods
 const { WorkshopCache, CATEGORIES } = require('../core/workshop');
 const steam = require('../core/steam');
 const launcher = require('../core/launcher');
+const bisect = require('../core/bisect');
+const { listCrashes } = require('../core/minidump');
 
 app.setName('Warloader3');
 const CONFIG_DIR = process.env.WARLOADER_CONFIG_DIR || path.join(app.getPath('appData'), 'warloader3');
@@ -112,7 +114,7 @@ function profileView(name) {
   const p = store.state.profiles[name];
   if (!p) return null;
   const entries = scanResult ? reconcile(p.entries, scanResult.mods) : p.entries;
-  return { name, entries, knownGood: p.knownGood || null, updatedAt: p.updatedAt, createdAt: p.createdAt };
+  return { name, entries, knownGood: p.knownGood || null, autoSort: p.autoSort !== false, updatedAt: p.updatedAt, createdAt: p.createdAt };
 }
 
 function stateView() {
@@ -137,6 +139,8 @@ function stateView() {
     dryLaunch: DRY_LAUNCH,
     steamLaunchOption: launcher.STEAM_LAUNCH_OPTION,
     version: app.getVersion(),
+    bisect: bisect.view(store.state.bisect || null),
+    gameRunning: launcher.gameRunning(),
   };
 }
 
@@ -204,6 +208,60 @@ function doWrite(entries) {
   return { ...res, skipped, count };
 }
 
+// ----- launching and watching the game -----
+let monitor = null;
+
+async function startGame(entries, { profile = null, bisect: isBisect = false } = {}) {
+  if (!DRY_LAUNCH && launcher.gameRunning()) throw new Error('Warhammer III is already running.');
+  const written = doWrite(entries);
+  const res = await launcher.launch(scanResult.install, store.settings.launchMethod, {
+    logFile: path.join(CONFIG_DIR, 'logs', 'last-launch.log'),
+    dryRun: DRY_LAUNCH,
+  });
+  const at = Date.now();
+  store.state.lastLaunch = { time: at, profile, method: res.method, bisect: isBisect };
+  store.save();
+  if (!res.dryRun) watchGame(at, isBisect);
+  return { written, launch: res };
+}
+
+/** Poll for the game process; report when it exits, with any crash dump written since the launch. */
+function watchGame(launchedAt, isBisect) {
+  if (monitor) clearInterval(monitor);
+  let seen = false;
+  let firstSeen = null;
+  monitor = setInterval(() => {
+    const running = launcher.gameRunning();
+    const now = Date.now();
+    if (running && !seen) {
+      seen = true;
+      firstSeen = now;
+      send('game:started', { at: now });
+    }
+    if (!running && (seen || now - launchedAt > 120000)) {
+      clearInterval(monitor);
+      monitor = null;
+      // give the crash reporter a moment to finish writing
+      setTimeout(() => {
+        const install = scanResult.install;
+        const crashes = listCrashes(install.appDataDir, { gameDir: install.gameDir, limit: 5 }).filter((c) => c.mtime >= launchedAt - 2000);
+        const noCleanExit = install.appDataDir ? fs.existsSync(path.join(install.appDataDir, 'logs', 'no_clean_exit')) : false;
+        send('game:exited', {
+          started: seen,
+          durationMs: seen ? Date.now() - firstSeen : 0,
+          crash: crashes[0] || null,
+          noCleanExit,
+          bisect: isBisect,
+        });
+      }, 2500);
+    }
+  }, 3000);
+}
+
+function send(channel, payload) {
+  if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+}
+
 function wrap(fn) {
   return async (_e, ...args) => {
     try {
@@ -241,8 +299,10 @@ function registerIpc() {
     const list = normalizeEntries(entries);
     return mode === 'alpha' ? sortAlphabetical(list) : sortSmart(list, scanResult.mods);
   });
-  h('profile:save', (name, entries) => {
-    store.upsertProfile(name, entries);
+  h('profile:save', (name, entries, extra = {}) => {
+    const patch = {};
+    if (typeof extra.autoSort === 'boolean') patch.autoSort = extra.autoSort;
+    store.upsertProfile(name, entries, patch);
     return profileView(name);
   });
   h('profile:create', (name, mode, entries) => {
@@ -332,17 +392,61 @@ function registerIpc() {
     return { method, planned, error, steamRunning: launcher.steamRunning(), gameRunning: launcher.gameRunning() };
   });
   h('game:launch', async (name, entries) => {
-    if (!DRY_LAUNCH && launcher.gameRunning()) throw new Error('Warhammer III is already running.');
     if (name) store.upsertProfile(name, entries);
-    const written = doWrite(entries);
-    const res = await launcher.launch(scanResult.install, store.settings.launchMethod, {
-      logFile: path.join(CONFIG_DIR, 'logs', 'last-launch.log'),
-      dryRun: DRY_LAUNCH,
-    });
-    store.state.lastLaunch = { time: Date.now(), profile: name, method: res.method };
-    store.save();
-    return { written, launch: res };
+    return startGame(entries, { profile: name });
   });
+  h('crashes:list', () => listCrashes(scanResult && scanResult.install.appDataDir, { gameDir: scanResult && scanResult.install.gameDir }));
+
+  // ----- crash bisect -----
+  const bview = () => bisect.view(store.state.bisect || null);
+  h('bisect:get', () => bview());
+  h('bisect:start', (name, entries, opts = {}) => {
+    if (store.state.bisect && store.state.bisect.phase !== 'done') throw new Error('A crash bisect is already running. Finish or stop it first.');
+    store.upsertProfile(name, entries);
+    store.setBisect(bisect.create({ profile: name, entries: normalizeEntries(entries), mods: scanResult.mods, vanillaCheck: opts.vanillaCheck !== false, mode: opts.mode || 'startup' }));
+    return bview();
+  });
+  const bisectEntries = () => {
+    const b = store.state.bisect;
+    if (!b || !b.step) throw new Error('No crash bisect step to test');
+    const p = store.state.profiles[b.profile];
+    if (!p) throw new Error(`Profile ${b.profile} no longer exists`);
+    return bisect.testEntries(b, reconcile(p.entries, scanResult.mods));
+  };
+  h('bisect:launch', async () => {
+    const r = await startGame(bisectEntries(), { bisect: true });
+    store.state.bisect.step.launchedAt = Date.now();
+    store.save();
+    return { ...r, bisect: bview() };
+  });
+  h('bisect:write', () => ({ written: doWrite(bisectEntries()), bisect: bview() }));
+  h('bisect:record', (outcome, info) => {
+    store.setBisect(bisect.record(store.state.bisect, outcome, info || {}));
+    return bview();
+  });
+  h('bisect:undo', () => {
+    store.setBisect(bisect.undo(store.state.bisect));
+    return bview();
+  });
+  h('bisect:stop', (opts = {}) => {
+    const b = store.state.bisect;
+    let written = null;
+    if (b && opts.restore) {
+      const p = store.state.profiles[b.profile];
+      if (p) written = doWrite(reconcile(p.entries, scanResult.mods));
+    }
+    store.setBisect(null);
+    return { written };
+  });
+  h('bisect:disableCulprit', () => {
+    const b = store.state.bisect;
+    if (!b || !b.result || b.result.cluster == null) throw new Error('No culprit found yet');
+    const off = new Set(b.clusters[b.result.cluster].packs.map((x) => x.toLowerCase()));
+    const p = store.state.profiles[b.profile];
+    store.upsertProfile(b.profile, p.entries.map((e) => (off.has(e.pack.toLowerCase()) ? { ...e, enabled: false, pin: undefined } : e)));
+    return stateView();
+  });
+
   h('settings:set', (patch) => store.setSettings(patch));
   h('modmeta:set', (key, patch) => {
     store.setModMeta(key, patch);
