@@ -6,6 +6,6 @@ Comment=Profiles, load order and compatibility checks for Warhammer III mods
 Exec=warloader3 %U
 Icon=warloader3
 Terminal=false
-Categories=Game;Utility;
+Categories=Game;
 Keywords=total war;warhammer;mods;mod manager;proton;
 StartupWMClass=Warloader3
