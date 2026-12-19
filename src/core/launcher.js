@@ -58,11 +58,30 @@ function steamRunning() {
   }
 }
 
-function gameRunning() {
+/**
+ * Whether any process's command line matches `re` (what `pgrep -f` does), read straight from /proc:
+ * the game monitor checks this every few seconds while the game runs, and starting a pgrep process
+ * for it each time is wasted work next to the game.
+ */
+function procRunning(re, procDir = '/proc') {
+  let names;
+  try { names = fs.readdirSync(procDir); } catch { return null; }
+  for (const n of names) {
+    if (!/^\d+$/.test(n) || Number(n) === process.pid) continue;
+    let cmd;
+    try { cmd = fs.readFileSync(`${procDir}/${n}/cmdline`, 'latin1'); } catch { continue; }
+    if (cmd && re.test(cmd)) return true;
+  }
+  return false;
+}
+
+function gameRunning(procDir = '/proc') {
   try {
     if (process.platform === 'win32') {
       return /Warhammer3\.exe/i.test(execFileSync('tasklist', ['/FI', 'IMAGENAME eq Warhammer3.exe'], { encoding: 'utf8' }));
     }
+    const viaProc = procRunning(/Warhammer3\.exe/, procDir);
+    if (viaProc !== null) return viaProc;
     execFileSync('pgrep', ['-f', 'Warhammer3\\.exe'], { stdio: 'ignore' });
     return true;
   } catch {
@@ -109,6 +128,21 @@ function launchOptionsScript(options) {
   return { options: o, script };
 }
 
+/** The GPUs as PCI ids (/sys/class/drm/cardN/device/{vendor,device}), e.g. [{ vendor: '10de', device: '2d59' }]. */
+function gpus(drmDir = '/sys/class/drm') {
+  let names = [];
+  try { names = fs.readdirSync(drmDir).filter((n) => /^card\d+$/.test(n)).sort(); } catch { return []; }
+  const out = [];
+  const id = (f) => fs.readFileSync(f, 'utf8').trim().toLowerCase().replace(/^0x/, '');
+  for (const n of names) {
+    try { out.push({ vendor: id(path.join(drmDir, n, 'device', 'vendor')), device: id(path.join(drmDir, n, 'device', 'device')) }); } catch { /* no device */ }
+  }
+  return out;
+}
+const NVIDIA = '10de';
+// Launch options that already choose a GPU themselves.
+const PICKS_GPU = /\b(prime-run|DRI_PRIME|__NV_PRIME_RENDER_OFFLOAD|__VK_LAYER_NV_optimus|MESA_VK_DEVICE_SELECT|DXVK_FILTER_DEVICE_NAME|switcherooctl)\b/;
+
 let systemdRunOk = null;
 /** Whether `systemd-run --user --scope` works here (a user systemd manager and its bus are reachable). */
 function canUseScope() {
@@ -120,7 +154,7 @@ function canUseScope() {
   return systemdRunOk;
 }
 
-function plan(install, method, { startupArgs = [], launchOptions = true, runtime = true, scope = true, now = Date.now() } = {}) {
+function plan(install, method, { startupArgs = [], launchOptions = true, runtime = true, scope = true, dgpu = true, gpuList = null, now = Date.now() } = {}) {
   const notes = [];
   const applied = [];
   if (!install.gameDir) throw new Error('Game folder not found');
@@ -169,8 +203,20 @@ function plan(install, method, { startupArgs = [], launchOptions = true, runtime
 
   // The game's own Steam launch options (gamemoderun, mangohud, PROTON_* variables, ...), as Steam applies them.
   let gamemode = false;
+  const opts = launchOptions ? (install.launchOptionsOverride !== undefined ? install.launchOptionsOverride : gameLaunchOptions(install.steamRoot)) : null;
+
+  // Laptops with an NVIDIA GPU next to an integrated one: render on the NVIDIA GPU, as prime-run does, and
+  // let Vulkan (DXVK) see only that GPU, so the game can never end up on the integrated one.
+  // (__VK_LAYER_NV_optimus=NVIDIA_only does not filter inside the Steam Linux Runtime; Mesa's
+  // device-select layer does.) Launch options that pick a GPU themselves win.
+  const cards = gpuList || gpus();
+  const nv = cards.find((g) => g.vendor === NVIDIA);
+  if (dgpu && nv && cards.some((g) => g.vendor !== NVIDIA) && !PICKS_GPU.test(opts || '')) {
+    Object.assign(env, { __NV_PRIME_RENDER_OFFLOAD: '1', __GLX_VENDOR_LIBRARY_NAME: 'nvidia', MESA_VK_DEVICE_SELECT: `${nv.vendor}:${nv.device}!` });
+    applied.push(`NVIDIA GPU only (PRIME offload, Vulkan device ${nv.vendor}:${nv.device})`);
+  }
+
   if (launchOptions) {
-    const opts = install.launchOptionsOverride !== undefined ? install.launchOptionsOverride : gameLaunchOptions(install.steamRoot);
     const lo = launchOptionsScript(opts);
     if (lo && lo.script) {
       let script = lo.script;
@@ -215,8 +261,8 @@ function requestGamemode(pid) {
 }
 
 /** Start the game. Output goes to `logFile`. Resolves once the process has been spawned. */
-function launch(install, method, { logFile, dryRun = false, startupArgs = [], launchOptions = true, runtime = true, scope = true } = {}) {
-  const p = plan(install, method, { startupArgs, launchOptions, runtime, scope });
+function launch(install, method, { logFile, dryRun = false, startupArgs = [], launchOptions = true, runtime = true, scope = true, dgpu = true } = {}) {
+  const p = plan(install, method, { startupArgs, launchOptions, runtime, scope, dgpu });
   if (p.method !== 'steam' && !steamRunning()) {
     p.notes.push('Steam is not running; the game needs it for Workshop and achievements. Start Steam first if the game exits right away.');
   }
@@ -301,4 +347,4 @@ async function startSteam(install, { timeoutMs = 90000, settleMs = 10000, onStat
   return { started: true };
 }
 
-module.exports = { requestGamemode, launchOptionsScript, campaignLoadArgs, closeGame, gamePids, cleanEnv, startSteam, plan, launch, steamRunning, gameRunning, STEAM_LAUNCH_OPTION, MOD_ARG };
+module.exports = { gpus, procRunning, requestGamemode, launchOptionsScript, campaignLoadArgs, closeGame, gamePids, cleanEnv, startSteam, plan, launch, steamRunning, gameRunning, STEAM_LAUNCH_OPTION, MOD_ARG };

@@ -960,7 +960,9 @@ async function renderSettings() {
       <label class="radio"><input type="radio" name="lm" value="steam" ${method === 'steam' ? 'checked' : ''}><div><b>Through Steam</b><span>Calls steam.exe -applaunch 1142710. Needs a launch option that skips CA's launcher.</span></div></label>`}
       ${linux && method === 'proton' ? `
       <label class="check"><input type="checkbox" id="sLaunchOpts" ${st.settings.steamLaunchOptions !== false ? 'checked' : ''}> Use the game's Steam launch options (<span class="mono">gamemoderun</span>, <span class="mono">mangohud</span>, <span class="mono">PROTON_*</span> variables…), as Steam does</label>
-      <label class="check"><input type="checkbox" id="sRuntime" ${st.settings.steamRuntime !== false ? 'checked' : ''}> Run Proton inside the Steam Linux Runtime it was built for, as Steam does (recommended)</label>` : ''}
+      <label class="check"><input type="checkbox" id="sRuntime" ${st.settings.steamRuntime !== false ? 'checked' : ''}> Run Proton inside the Steam Linux Runtime it was built for, as Steam does (recommended)</label>
+      <label class="check"><input type="checkbox" id="sDgpu" ${st.settings.dedicatedGpu !== false ? 'checked' : ''}> Laptops with an NVIDIA GPU: always render on the NVIDIA GPU, never on the integrated one</label>` : ''}
+      <label class="check"><input type="checkbox" id="sMinimize" ${st.settings.minimizeWhilePlaying !== false ? 'checked' : ''}> Minimize Warloader3 while the game runs, so it uses no CPU or GPU next to the game (restored when the game closes)</label>
       ${info && info.planned && info.planned.applied && info.planned.applied.length ? `<ul class="plain applied">${info.planned.applied.map((a) => `<li>✓ ${esc(a)}</li>`).join('')}</ul>` : ''}
       ${info && info.planned && info.planned.notes && info.planned.notes.length ? `<p style="color:var(--warn)">${info.planned.notes.map(esc).join('<br>')}</p>` : ''}
       ${info && info.planned ? `<p class="muted">Command: <span class="mono">${esc([info.planned.cmd, ...info.planned.args].join(' '))}</span></p>` : ''}
@@ -1037,6 +1039,8 @@ async function renderSettings() {
   $('#sSaves').onchange = async (ev) => { S.state.settings = await api(wl.setSettings, { backupSaves: ev.target.checked }); };
   if ($('#sSteam')) $('#sSteam').onchange = async (ev) => { S.state.settings = await api(wl.setSettings, { startSteam: ev.target.checked }); };
   if ($('#sLaunchOpts')) $('#sLaunchOpts').onchange = async (ev) => { S.state.settings = await api(wl.setSettings, { steamLaunchOptions: ev.target.checked }); renderSettings(); };
+  if ($('#sDgpu')) $('#sDgpu').onchange = async (ev) => { S.state.settings = await api(wl.setSettings, { dedicatedGpu: ev.target.checked }); renderSettings(); };
+  $('#sMinimize').onchange = async (ev) => { S.state.settings = await api(wl.setSettings, { minimizeWhilePlaying: ev.target.checked }); };
   if ($('#sRuntime')) $('#sRuntime').onchange = async (ev) => { S.state.settings = await api(wl.setSettings, { steamRuntime: ev.target.checked }); renderSettings(); };
   $('#openLog').onclick = () => api(wl.openPath, st.logFile.replace(/[\\/][^\\/]+$/, '')).catch(fail);
 

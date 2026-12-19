@@ -605,7 +605,7 @@ test('Proton launch: runtime container, launch options and gamemode, like Steam'
   assert.strictEqual(steam.gameLaunchOptions(root), 'PROTON_ENABLE_NVAPI=1 gamemoderun mangohud %command%');
 
   const install = { steamRoot: root, library: root, libraries: [], gameDir: '/games/Total War WARHAMMER III', exe: '/games/Total War WARHAMMER III/Warhammer3.exe', protonDir: proton, prefixDir: '/pfx' };
-  const p = plan(install, 'proton', { scope: false });
+  const p = plan(install, 'proton', { scope: false, gpuList: [] });
   assert.strictEqual(p.cmd, '/bin/sh');
   // gamemoderun cannot reach gamemoded from inside the container: Warloader3 registers the game instead
   assert.deepStrictEqual(p.args.slice(0, 3), ['-c', 'PROTON_ENABLE_NVAPI=1 mangohud "$@"', 'sh']);
@@ -614,17 +614,46 @@ test('Proton launch: runtime container, launch options and gamemode, like Steam'
   assert.strictEqual(p.env.STEAM_COMPAT_TOOL_PATHS, `${proton}:${slr}`);
 
   // without the runtime gamemoderun works as it is
-  const q = plan(install, 'proton', { scope: false, runtime: false });
+  const q = plan(install, 'proton', { scope: false, runtime: false, gpuList: [] });
   assert.strictEqual(q.args[1], 'PROTON_ENABLE_NVAPI=1 gamemoderun mangohud "$@"');
   assert.strictEqual(q.gamemode, false);
   assert.strictEqual(q.args[3], path.join(proton, 'proton'));
 
   // both off: the plain Proton command
-  const r = plan(install, 'proton', { scope: false, runtime: false, launchOptions: false });
+  const r = plan(install, 'proton', { scope: false, runtime: false, launchOptions: false, gpuList: [] });
   assert.deepStrictEqual([r.cmd, ...r.args], [path.join(proton, 'proton'), 'waitforexitandrun', install.exe, 'used_mods.txt;']);
 
   // runtime not installed: Proton runs without it and says so
-  const s = plan({ ...install, runtimeOverride: { appId: '4183110', dir: null, entry: null, args: [] } }, 'proton', { scope: false, launchOptions: false });
+  const s = plan({ ...install, runtimeOverride: { appId: '4183110', dir: null, entry: null, args: [] } }, 'proton', { scope: false, launchOptions: false, gpuList: [] });
   assert.strictEqual(s.cmd, path.join(proton, 'proton'));
   assert.match(s.notes.join(' '), /not installed/);
+});
+
+test('hybrid NVIDIA laptops render on the NVIDIA GPU unless the launch options pick one', () => {
+  const { plan, gpus, gameRunning } = require('../src/core/launcher');
+  const drm = path.join(tmp, 'drm');
+  for (const [card, vendor, device] of [['card1', '0x1002', '0x1900'], ['card2', '0x10de', '0x2d59']]) {
+    fs.mkdirSync(path.join(drm, card, 'device'), { recursive: true });
+    fs.writeFileSync(path.join(drm, card, 'device', 'vendor'), `${vendor}\n`);
+    fs.writeFileSync(path.join(drm, card, 'device', 'device'), `${device}\n`);
+  }
+  fs.mkdirSync(path.join(drm, 'card1-eDP-1'), { recursive: true }); // a connector, not a GPU
+  const list = gpus(drm);
+  assert.deepStrictEqual(list, [{ vendor: '1002', device: '1900' }, { vendor: '10de', device: '2d59' }]);
+  const install = { steamRoot: null, gameDir: '/g', exe: '/g/Warhammer3.exe', protonDir: path.join(tmp, 'steamroot', 'compatibilitytools.d', 'GE-Test'), prefixDir: '/pfx', runtimeOverride: null };
+  const p = plan({ ...install, launchOptionsOverride: 'mangohud %command%' }, 'proton', { scope: false, gpuList: list });
+  assert.strictEqual(p.env.MESA_VK_DEVICE_SELECT, '10de:2d59!');
+  assert.strictEqual(p.env.__NV_PRIME_RENDER_OFFLOAD, '1');
+  // the user's own choice wins, and a single GPU needs nothing
+  assert.strictEqual(plan({ ...install, launchOptionsOverride: 'prime-run %command%' }, 'proton', { scope: false, gpuList: list }).env.MESA_VK_DEVICE_SELECT, undefined);
+  assert.strictEqual(plan({ ...install, launchOptionsOverride: null }, 'proton', { scope: false, gpuList: [list[1]] }).env.MESA_VK_DEVICE_SELECT, undefined);
+  assert.strictEqual(plan({ ...install, launchOptionsOverride: null }, 'proton', { scope: false, gpuList: list, dgpu: false }).env.MESA_VK_DEVICE_SELECT, undefined);
+
+  // the game check reads /proc itself instead of starting pgrep
+  const proc = path.join(tmp, 'proc-run');
+  fs.mkdirSync(path.join(proc, '200'), { recursive: true });
+  fs.writeFileSync(path.join(proc, '200', 'cmdline'), 'python3\0proton\0waitforexitandrun\0/x/Warhammer3.exe\0');
+  assert.strictEqual(gameRunning(proc), true);
+  fs.writeFileSync(path.join(proc, '200', 'cmdline'), 'bash\0');
+  assert.strictEqual(gameRunning(proc), false);
 });

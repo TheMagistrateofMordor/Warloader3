@@ -313,7 +313,7 @@ function maybeBackupSaves(content, { reason, profile, force = false } = {}) {
 
 /** The launch settings plan() takes, from the user's settings. */
 function launchSettings() {
-  return { launchOptions: store.settings.steamLaunchOptions !== false, runtime: store.settings.steamRuntime !== false };
+  return { launchOptions: store.settings.steamLaunchOptions !== false, runtime: store.settings.steamRuntime !== false, dgpu: store.settings.dedicatedGpu !== false };
 }
 
 async function startGame(entries, { profile = null, bisect: isBisect = false, save = null, preflight = false } = {}) {
@@ -385,6 +385,7 @@ function luaLogState() {
  * Poll for the game process; report when it exits, with any crash dump written since the launch.
  * During a pre-flight check the game is closed again once it reached the main menu.
  */
+let minimizedForGame = false;
 function watchGame(launchedAt, { isBisect = false, preflight = null, gamemode = false } = {}) {
   if (monitor) clearInterval(monitor);
   let seen = false;
@@ -413,6 +414,11 @@ function watchGame(launchedAt, { isBisect = false, preflight = null, gamemode = 
       seen = true;
       firstSeen = now;
       send('game:started', { at: now, preflight: !!preflight });
+      // A minimized window is throttled by Chromium (no painting, slow timers): nothing competes with the game.
+      if (store.settings.minimizeWhilePlaying !== false && win && !win.isDestroyed() && !win.isMinimized()) {
+        win.minimize();
+        minimizedForGame = true;
+      }
     }
     if (preflight && !verdict && running) {
       const ev = preflightCheck.evaluate({ now, launchedAt, firstSeen, running, luaLog: luaLogState(), crash: null }, PF_OPTS);
@@ -439,6 +445,8 @@ function watchGame(launchedAt, { isBisect = false, preflight = null, gamemode = 
     if (!running && (seen || now - launchedAt > 120000)) {
       clearInterval(monitor);
       monitor = null;
+      if (minimizedForGame && win && !win.isDestroyed() && win.isMinimized()) win.restore();
+      minimizedForGame = false;
       // give the crash reporter a moment to finish writing
       setTimeout(() => {
         const install = scanResult.install;

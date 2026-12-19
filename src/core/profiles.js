@@ -13,6 +13,8 @@ const DEFAULT_SETTINGS = {
   startSteam: true, // start the Steam client before launching when it is not running
   steamLaunchOptions: true, // Proton method: apply the game's Steam launch options (gamemoderun, mangohud, ...)
   steamRuntime: true, // Proton method: run Proton inside the Steam Linux Runtime it was built for
+  dedicatedGpu: true, // laptops with an NVIDIA GPU next to another one: render on the NVIDIA GPU (PRIME offload)
+  minimizeWhilePlaying: true, // minimize Warloader3 while the game runs, restore it afterwards
   backupSaves: true, // copy the newest saves before the game starts with a different mod set
   saveBackupCount: 3,
   saveBackupSets: 5,
