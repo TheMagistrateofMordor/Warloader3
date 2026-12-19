@@ -346,9 +346,77 @@ function gameVersion(info) {
   }
 }
 
+const STEAMID64_BASE = 76561197960265728n;
+
+/**
+ * The game's launch options (Steam → Properties → Launch options) of the Steam user who signed in last,
+ * read from userdata/<account>/config/localconfig.vdf. null when none are set.
+ */
+function gameLaunchOptions(steamRoot, appId = APP_ID) {
+  if (!steamRoot) return null;
+  const files = [];
+  const users = get(readVdf(path.join(steamRoot, 'config', 'loginusers.vdf')), 'users') || {};
+  const recent = Object.keys(users).find((id) => String(get(users[id], 'MostRecent')) === '1');
+  if (recent) {
+    try { files.push(path.join(steamRoot, 'userdata', String(BigInt(recent) - STEAMID64_BASE), 'config', 'localconfig.vdf')); } catch { /* not a SteamID64 */ }
+  }
+  // Otherwise (or when that file is missing) the localconfig.vdf that changed last.
+  let dirs = [];
+  try { dirs = fs.readdirSync(path.join(steamRoot, 'userdata')).filter((d) => /^\d+$/.test(d)); } catch { /* no userdata */ }
+  const byTime = dirs
+    .map((d) => path.join(steamRoot, 'userdata', d, 'config', 'localconfig.vdf'))
+    .map((f) => { try { return { f, t: fs.statSync(f).mtimeMs }; } catch { return null; } })
+    .filter(Boolean)
+    .sort((a, b) => b.t - a.t)
+    .map((x) => x.f);
+  for (const f of [...files, ...byTime]) {
+    if (!exists(f)) continue;
+    const steam = get(get(get(get(readVdf(f), 'UserLocalConfigStore'), 'Software'), 'Valve'), 'Steam');
+    const opt = get(get(get(steam, 'apps'), appId), 'LaunchOptions');
+    return typeof opt === 'string' && opt.trim() ? opt.trim() : null;
+  }
+  return null;
+}
+
+/** The "manifest" block of a compat tool's toolmanifest.vdf, or null. */
+function toolManifest(dir) {
+  return get(readVdf(path.join(dir, 'toolmanifest.vdf')), 'manifest') || null;
+}
+
+/** Install folder of a Steam app (a tool such as a Steam Linux Runtime) in any library, or null. */
+function appInstallDir(appId, libraries) {
+  for (const lib of libraries) {
+    const acf = readVdf(path.join(lib, 'steamapps', `appmanifest_${appId}.acf`));
+    const dir = get(get(acf, 'AppState'), 'installdir');
+    if (dir && exists(path.join(lib, 'steamapps', 'common', dir))) return path.join(lib, 'steamapps', 'common', dir);
+  }
+  return null;
+}
+
+/**
+ * The Steam Linux Runtime container a Proton build asks for (require_tool_appid in its toolmanifest.vdf),
+ * as Steam runs it: { appId, dir, entry, args } where args still hold %verb%. dir and entry are null when
+ * that runtime is not installed; the result is null when the Proton build needs none.
+ */
+function protonRuntime(protonDir, steamRoot) {
+  if (!protonDir) return null;
+  const m = toolManifest(protonDir);
+  const appId = m && get(m, 'require_tool_appid');
+  if (!appId) return null;
+  const dir = steamRoot ? appInstallDir(String(appId), libraryFolders(steamRoot)) : null;
+  if (!dir) return { appId: String(appId), dir: null, entry: null, args: [] };
+  const rm = toolManifest(dir);
+  const parts = String((rm && get(rm, 'commandline')) || '/_v2-entry-point --verb=%verb% --').trim().split(/\s+/);
+  const entry = path.join(dir, parts[0]);
+  return { appId: String(appId), dir, name: path.basename(dir), entry: exists(entry) ? entry : null, args: parts.slice(1) };
+}
+
 module.exports = {
   APP_ID,
   discover,
+  gameLaunchOptions,
+  protonRuntime,
+  libraryFolders,
   toGamePath,
   fromGamePath,
   readAppManifest,

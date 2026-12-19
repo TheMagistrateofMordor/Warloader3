@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, Menu, nativeImage } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -77,6 +77,64 @@ function categoriesFor(m) {
   return { categories: m.inferred || [], categorySource: 'inferred' };
 }
 
+// ---------- thumbnails ----------
+// Workshop previews are often 1–2 megapixels; the table shows them at 54×30. Decoded at full size, a few
+// hundred of them take hundreds of MB in the renderer, so the table gets small JPEG copies instead.
+const THUMB_DIR = path.join(CACHE_DIR, 'thumbs');
+const THUMB_WIDTH = 160;
+const thumbs = new Map(); // preview path -> thumbnail path, or '' when the image cannot be read here (GIF)
+let thumbsRunning = null;
+
+function thumbPath(preview) {
+  try {
+    const st = fs.statSync(preview);
+    const id = crypto.createHash('sha1').update(`${preview}\0${st.size}\0${st.mtimeMs}`).digest('hex').slice(0, 20);
+    return path.join(THUMB_DIR, `${id}.jpg`);
+  } catch {
+    return null;
+  }
+}
+
+/** Make the missing thumbnails, a few at a time so the window stays responsive; tells the renderer when done. */
+function ensureThumbs() {
+  if (thumbsRunning || !scanResult) return thumbsRunning;
+  thumbsRunning = (async () => {
+    fs.mkdirSync(THUMB_DIR, { recursive: true });
+    const keep = new Set();
+    let made = 0;
+    const previews = [...new Set(scanResult.mods.map((m) => m.preview).filter(Boolean))];
+    for (let i = 0; i < previews.length; i++) {
+      const preview = previews[i];
+      const out = thumbPath(preview);
+      if (!out) { thumbs.set(preview, ''); continue; }
+      keep.add(path.basename(out));
+      if (!fs.existsSync(out)) {
+        try {
+          const img = nativeImage.createFromPath(preview);
+          if (img.isEmpty()) { thumbs.set(preview, ''); continue; } // GIF (often animated) named .png
+          const { width } = img.getSize();
+          const small = width > THUMB_WIDTH ? img.resize({ width: THUMB_WIDTH, quality: 'good' }) : img;
+          fs.writeFileSync(out, small.toJPEG(82));
+          made++;
+        } catch (err) {
+          log('thumbnail failed', preview, err);
+          thumbs.set(preview, '');
+          continue;
+        }
+        if (made % 8 === 0) await new Promise((r) => setImmediate(r));
+      }
+      thumbs.set(preview, out);
+    }
+    // Thumbnails of previews that are gone or changed.
+    try {
+      for (const f of fs.readdirSync(THUMB_DIR)) if (!keep.has(f)) fs.rmSync(path.join(THUMB_DIR, f), { force: true });
+    } catch { /* ignore */ }
+    if (made) log('thumbnails made:', made);
+    send('thumbs:ready', Object.fromEntries(scanResult.mods.filter((m) => thumbs.has(m.preview)).map((m) => [m.key, thumbs.get(m.preview)])));
+  })().finally(() => { thumbsRunning = null; });
+  return thumbsRunning;
+}
+
 /** What the renderer needs about each mod (no file lists). */
 function slimMods() {
   const ws = (scanResult && scanResult.workshopState) || { items: {} };
@@ -91,6 +149,7 @@ function slimMods() {
       dir: m.dir,
       path: m.path,
       preview: m.preview,
+      thumb: m.preview && thumbs.has(m.preview) ? thumbs.get(m.preview) : null,
       previewUrl: d && d.previewUrl,
       title: (d && d.title) || null,
       description: (d && d.description) || '',
@@ -252,6 +311,11 @@ function maybeBackupSaves(content, { reason, profile, force = false } = {}) {
   }
 }
 
+/** The launch settings plan() takes, from the user's settings. */
+function launchSettings() {
+  return { launchOptions: store.settings.steamLaunchOptions !== false, runtime: store.settings.steamRuntime !== false };
+}
+
 async function startGame(entries, { profile = null, bisect: isBisect = false, save = null, preflight = false } = {}) {
   if ((!DRY_LAUNCH || FAKE_GAME) && launcher.gameRunning()) throw new Error('Warhammer III is already running.');
   const method = store.settings.launchMethod;
@@ -271,6 +335,7 @@ async function startGame(entries, { profile = null, bisect: isBisect = false, sa
     logFile: path.join(CONFIG_DIR, 'logs', 'last-launch.log'),
     dryRun: DRY_LAUNCH,
     startupArgs,
+    ...launchSettings(),
   });
   const at = Date.now();
   store.state.lastLaunch = { time: at, profile, method: res.method, bisect: isBisect, save, preflight };
@@ -279,11 +344,11 @@ async function startGame(entries, { profile = null, bisect: isBisect = false, sa
   store.state.sessions = [...(store.state.sessions || []), { id: at, start: at, end: null, profile, bisect: isBisect, preflight, packs, dryRun: !!res.dryRun && !FAKE_GAME }].slice(-60);
   if (!preflight) store.state.lastLaunchModsHash = hash(content);
   store.save();
-  log('launch', res.dryRun ? '(dry run)' : `pid ${res.pid}`, res.method, `${written.count} mods`, profile ? `profile ${profile}` : '', isBisect ? 'bisect' : '', save ? `save ${save}` : '', preflight ? 'pre-flight' : '');
+  log('launch', res.dryRun ? '(dry run)' : `pid ${res.pid}`, res.method, `${written.count} mods`, profile ? `profile ${profile}` : '', isBisect ? 'bisect' : '', save ? `save ${save}` : '', preflight ? 'pre-flight' : '', res.applied && res.applied.length ? `with ${res.applied.join('; ')}` : '');
   res.steamStarted = steamStarted;
   res.savesBackup = savesBackup && !savesBackup.skipped && savesBackup.set ? { id: savesBackup.set.id, files: savesBackup.set.files.length } : null;
   if (FAKE_GAME) startFakeGame();
-  if (!res.dryRun || FAKE_GAME) watchGame(at, { isBisect, preflight: preflight ? { modsHash: hash(content), profile } : null });
+  if (!res.dryRun || FAKE_GAME) watchGame(at, { isBisect, preflight: preflight ? { modsHash: hash(content), profile } : null, gamemode: !!res.gamemode });
   return { written, launch: res };
 }
 
@@ -320,9 +385,10 @@ function luaLogState() {
  * Poll for the game process; report when it exits, with any crash dump written since the launch.
  * During a pre-flight check the game is closed again once it reached the main menu.
  */
-function watchGame(launchedAt, { isBisect = false, preflight = null } = {}) {
+function watchGame(launchedAt, { isBisect = false, preflight = null, gamemode = false } = {}) {
   if (monitor) clearInterval(monitor);
   let seen = false;
+  let gamemodeAsked = !gamemode;
   let firstSeen = null;
   let verdict = null; // pre-flight outcome once decided
   let closing = false;
@@ -333,6 +399,16 @@ function watchGame(launchedAt, { isBisect = false, preflight = null } = {}) {
   monitor = setInterval(async () => {
     const running = launcher.gameRunning();
     const now = Date.now();
+    if (!gamemodeAsked && running) {
+      // The game process itself (Wine shows it as ...\Warhammer3.exe) appears a few seconds after the wrappers.
+      const pids = launcher.gamePids();
+      if (pids.length) {
+        gamemodeAsked = true;
+        Promise.all(pids.map((pid) => launcher.requestGamemode(pid)))
+          .then((ok) => log('gamemode', ok.every(Boolean) ? 'on for' : 'request failed for', `pids ${pids.join(',')}`))
+          .catch((err) => log('gamemode request failed', err));
+      }
+    }
     if (running && !seen) {
       seen = true;
       firstSeen = now;
@@ -429,6 +505,7 @@ function registerIpc() {
   h('scan:run', async ({ workshop: fetchWs = true, forceWorkshop = false } = {}) => {
     scanResult = await runScan();
     ensureProfile();
+    ensureThumbs();
     let workshopError = null;
     if (fetchWs && store.settings.checkWorkshop) {
       const ids = [...new Set(scanResult.mods.map((m) => m.workshopId).filter(Boolean))];
@@ -547,8 +624,8 @@ function registerIpc() {
     let planned = null;
     let error = null;
     try {
-      const p = launcher.plan(scanResult.install, method);
-      planned = { method: p.method, cmd: p.cmd, args: p.args, cwd: p.cwd, notes: p.notes };
+      const p = launcher.plan(scanResult.install, method, launchSettings());
+      planned = { method: p.method, cmd: p.cmd, args: p.args, cwd: p.cwd, notes: p.notes, applied: p.applied };
     } catch (err) {
       error = String(err.message || err);
     }

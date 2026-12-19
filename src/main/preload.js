@@ -63,5 +63,6 @@ contextBridge.exposeInMainWorld('wl', {
   onPreflightPassed: (fn) => ipcRenderer.on('preflight:passed', (_e, p) => fn(p)),
   onPreflightUnsure: (fn) => ipcRenderer.on('preflight:unsure', (_e, p) => fn(p)),
   onPreflightCloseFailed: (fn) => ipcRenderer.on('preflight:closeFailed', (_e, p) => fn(p)),
+  onThumbs: (fn) => ipcRenderer.on('thumbs:ready', (_e, p) => fn(p)),
   onGameExited: (fn) => ipcRenderer.on('game:exited', (_e, p) => fn(p)),
 });

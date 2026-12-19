@@ -567,3 +567,64 @@ test('usageByPack lists the profiles that enable each pack', () => {
   assert.deepStrictEqual(u, { 'a.pack': ['alpha', 'Zeta'], 'c.pack': ['alpha'] });
   assert.deepStrictEqual(usageByPack(null), {});
 });
+
+test('Steam launch options become a shell wrapper around the game command, as Steam runs them', () => {
+  const { launchOptionsScript, STEAM_LAUNCH_OPTION } = require('../src/core/launcher');
+  assert.strictEqual(launchOptionsScript(''), null);
+  assert.strictEqual(launchOptionsScript('%command%'), null);
+  assert.deepStrictEqual(launchOptionsScript('PROTON_ENABLE_NVAPI=1 gamemoderun mangohud %command%'), { options: 'PROTON_ENABLE_NVAPI=1 gamemoderun mangohud %command%', script: 'PROTON_ENABLE_NVAPI=1 gamemoderun mangohud "$@"' });
+  // without %command% the options are extra game arguments
+  assert.strictEqual(launchOptionsScript('-skip_intro').script, '"$@" -skip_intro');
+  // Warloader3's own option for the Steam method counts as %command%
+  assert.strictEqual(launchOptionsScript(`mangohud ${STEAM_LAUNCH_OPTION}`).script, 'mangohud "$@"');
+  assert.strictEqual(launchOptionsScript(STEAM_LAUNCH_OPTION), null);
+  assert.ok(launchOptionsScript('%command% used_mods.txt;').skipped);
+});
+
+test('Proton launch: runtime container, launch options and gamemode, like Steam', () => {
+  const { plan } = require('../src/core/launcher');
+  const root = path.join(tmp, 'steamroot');
+  const proton = path.join(root, 'compatibilitytools.d', 'GE-Test');
+  const slr = path.join(root, 'steamapps', 'common', 'SteamLinuxRuntime_4');
+  fs.mkdirSync(proton, { recursive: true });
+  fs.mkdirSync(slr, { recursive: true });
+  fs.writeFileSync(path.join(proton, 'proton'), '#!/bin/sh\n');
+  fs.writeFileSync(path.join(proton, 'toolmanifest.vdf'), '"manifest"\n{\n "commandline" "/proton %verb%"\n "require_tool_appid" "4183110"\n}\n');
+  fs.writeFileSync(path.join(slr, '_v2-entry-point'), '#!/bin/sh\n');
+  fs.writeFileSync(path.join(slr, 'toolmanifest.vdf'), '"manifest"\n{\n "commandline" "/_v2-entry-point --verb=%verb% --"\n}\n');
+  fs.writeFileSync(path.join(root, 'steamapps', 'appmanifest_4183110.acf'), '"AppState"\n{\n "appid" "4183110"\n "installdir" "SteamLinuxRuntime_4"\n}\n');
+  // Steam user 76561197960265738 = account 10; another user's config changed later but did not sign in last
+  for (const [acct, opts] of [['10', 'PROTON_ENABLE_NVAPI=1 gamemoderun mangohud %command%'], ['20', 'other %command%']]) {
+    const dir = path.join(root, 'userdata', acct, 'config');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'localconfig.vdf'), `"UserLocalConfigStore"\n{\n "Software"\n {\n  "Valve"\n  {\n   "Steam"\n   {\n    "apps"\n    {\n     "1142710"\n     {\n      "LaunchOptions" "${opts}"\n     }\n    }\n   }\n  }\n }\n}\n`);
+  }
+  fs.mkdirSync(path.join(root, 'config'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'config', 'loginusers.vdf'), '"users"\n{\n "76561197960265738"\n {\n  "MostRecent" "1"\n }\n "76561197960265748"\n {\n  "MostRecent" "0"\n }\n}\n');
+  const steam = require('../src/core/steam');
+  assert.strictEqual(steam.gameLaunchOptions(root), 'PROTON_ENABLE_NVAPI=1 gamemoderun mangohud %command%');
+
+  const install = { steamRoot: root, library: root, libraries: [], gameDir: '/games/Total War WARHAMMER III', exe: '/games/Total War WARHAMMER III/Warhammer3.exe', protonDir: proton, prefixDir: '/pfx' };
+  const p = plan(install, 'proton', { scope: false });
+  assert.strictEqual(p.cmd, '/bin/sh');
+  // gamemoderun cannot reach gamemoded from inside the container: Warloader3 registers the game instead
+  assert.deepStrictEqual(p.args.slice(0, 3), ['-c', 'PROTON_ENABLE_NVAPI=1 mangohud "$@"', 'sh']);
+  assert.strictEqual(p.gamemode, true);
+  assert.deepStrictEqual(p.args.slice(3), [path.join(slr, '_v2-entry-point'), '--verb=waitforexitandrun', '--', path.join(proton, 'proton'), 'waitforexitandrun', install.exe, 'used_mods.txt;']);
+  assert.strictEqual(p.env.STEAM_COMPAT_TOOL_PATHS, `${proton}:${slr}`);
+
+  // without the runtime gamemoderun works as it is
+  const q = plan(install, 'proton', { scope: false, runtime: false });
+  assert.strictEqual(q.args[1], 'PROTON_ENABLE_NVAPI=1 gamemoderun mangohud "$@"');
+  assert.strictEqual(q.gamemode, false);
+  assert.strictEqual(q.args[3], path.join(proton, 'proton'));
+
+  // both off: the plain Proton command
+  const r = plan(install, 'proton', { scope: false, runtime: false, launchOptions: false });
+  assert.deepStrictEqual([r.cmd, ...r.args], [path.join(proton, 'proton'), 'waitforexitandrun', install.exe, 'used_mods.txt;']);
+
+  // runtime not installed: Proton runs without it and says so
+  const s = plan({ ...install, runtimeOverride: { appId: '4183110', dir: null, entry: null, args: [] } }, 'proton', { scope: false, launchOptions: false });
+  assert.strictEqual(s.cmd, path.join(proton, 'proton'));
+  assert.match(s.notes.join(' '), /not installed/);
+});

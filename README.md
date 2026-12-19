@@ -17,6 +17,7 @@ Warloader3 reads your installation directly (packs, Workshop folders, Steam's ow
 - Newly installed mods are added to every profile as disabled and marked **NEW**.
 
 **Load order**
+- The table shows small cached thumbnails (`~/.cache/warloader3/thumbs`) instead of the full Workshop previews, which keeps Warloader3's own memory use low while the game runs; animated GIF previews are shown as Steam's still copy.
 - **Auto-sort (on by default)** keeps the list in the recommended order after every change:
   1. alphabetical, the convention mod authors name their packs for (`!` sorts first and wins);
   2. a patch whose name extends its base mod's name (`…_compat`, `…_patch`, `…_fix`, `…_english`) directly above that base, so the patch wins the files they share;
@@ -69,7 +70,13 @@ Warloader3 reads your installation directly (packs, Workshop folders, Steam's ow
 - After every launch from Warloader3 you get a note when the game exits, with the crash dump if there is one.
 
 **Launching**
-- **Proton, direct** (Linux default): runs `proton waitforexitandrun Warhammer3.exe used_mods.txt;` with the Proton build and prefix Steam uses for the game (read from `config.vdf` / `compatdata`).
+- **Proton, direct** (Linux default): runs `proton waitforexitandrun Warhammer3.exe used_mods.txt;` with the Proton build and prefix Steam uses for the game (read from `config.vdf` / `compatdata`), the way Steam does it:
+  - **inside the Steam Linux Runtime** the Proton build asks for (`require_tool_appid` in its `toolmanifest.vdf`, e.g. *SteamLinuxRuntime_4* for GE-Proton 11), so Proton gets the libraries it was built for;
+  - **with the game's Steam launch options** (Properties → Launch options of the Steam user who signed in last), so `gamemoderun`, `mangohud`, `PROTON_*` variables and other wrappers work as when you start the game from Steam. Warloader3's own launch option for the Steam method counts as `%command%`;
+  - **gamemode works inside the runtime**: `gamemoderun` cannot reach gamemoded from inside the container (its library is not there, with Steam too), so Warloader3 registers the game process with gamemoded itself once it is up;
+  - **in a systemd scope of its own** (`warhammer3-….scope`), so the game's memory and CPU are not counted as Warloader3's, and closing or restarting Warloader3 never affects the game.
+
+  Both the runtime and the launch options can be switched off in Settings; the Settings view shows the exact command.
 - **Through Steam**: `steam -applaunch 1142710 used_mods.txt;`, together with a Steam launch option (copy button in Settings) that replaces CA's launcher with `Warhammer3.exe`.
 - **Direct** (Windows): starts `Warhammer3.exe used_mods.txt;` in the game folder.
 - Before writing, a dialog shows what changes (+/−), which missing packs are left out, and whether another program changed the file since Warloader3 last wrote it. The previous file is backed up (last 20 kept).
@@ -183,6 +190,8 @@ Warloader3 schrijft `used_mods.txt` zelf, met een back-up van het vorige bestand
 **Geschiedenis & saves**: elke versie van `used_mods.txt` die Warloader3 verving blijft bewaard; je kunt hem vergelijken met je profiel, terugzetten als profiel of terugschrijven. Voordat het spel start met een andere mod-set maakt Warloader3 een back-up van je nieuwste saves. Bij elke save zie je met welk profiel en hoeveel mods hij gespeeld is, en met één klik maak je een profiel met precies die mods. Draait Steam niet, dan start Warloader3 het eerst.
 
 **Voor je speelt**: *Continue* start het spel direct in je nieuwste save, en waarschuwt als die save met andere mods gespeeld is. Bovenaan de laadvolgorde zie je welke mods sinds je laatste speelsessie zijn bijgewerkt; de crash hunt kan dan alleen die mods verdenken. De **pre-flight check** start het spel met je nieuwe mod-set tot het hoofdmenu en sluit het weer, zodat een crash bij het opstarten opvalt voordat je een campagne laadt.
+
+**Starten zoals Steam**: met de methode *Proton, direct* start Warloader3 het spel nu zoals Steam dat doet. Proton draait in de Steam Linux Runtime waarvoor het gebouwd is, je eigen Steam launch options (`gamemoderun`, `mangohud`, `PROTON_*`) worden toegepast, en gamemode gaat ook echt aan. Het spel draait in een eigen systemd-scope, los van Warloader3. De tabel laadt kleine thumbnails in plaats van de volle previews, zodat Warloader3 zelf weinig geheugen gebruikt terwijl je speelt.
 
 **De lijst sorteren en opruimen**: klik op een kolomkop (aan/uit, naam, Workshop-ID, categorie, grootte, datum, status) om daarop te sorteren, nog een keer om om te draaien; `#` zet de laadvolgorde terug. Met de rechtermuisknop op een mod zet je hem aan of uit, verplaats je hem, kopieer je de Workshop-link, zet je uitgeschakelde afhankelijkheden aan of probeer je *alleen deze mod* (met `Ctrl+Z` terug). Het filter *Unused in all profiles* toont mods die in geen enkel profiel aan staan, *Large* de packs van 500 MB en meer. *Copy list* kopieert je actieve mods met Workshop-links, handig om een mod-set voor multiplayer te delen.
 

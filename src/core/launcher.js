@@ -3,8 +3,8 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawn, execFileSync } = require('child_process');
-const { APP_ID } = require('./steam');
+const { spawn, execFileSync, spawnSync } = require('child_process');
+const { APP_ID, gameLaunchOptions, protonRuntime } = require('./steam');
 
 const MOD_ARG = 'used_mods.txt;';
 
@@ -91,18 +91,48 @@ function libraryPaths(install) {
   return out.join(':');
 }
 
-function plan(install, method, { startupArgs = [] } = {}) {
+/**
+ * The game's Steam launch options as a shell script around the game command, the way Steam runs them:
+ * %command% becomes the command ("$@"); without %command% the options are extra arguments for the game.
+ * Warloader3's own launch option (for the Steam method) is the same as %command% here.
+ * Returns null when there is nothing to apply, or { skipped } when the options cannot be combined safely.
+ */
+function launchOptionsScript(options) {
+  let o = String(options || '').trim();
+  if (o.includes(STEAM_LAUNCH_OPTION)) o = o.replace(STEAM_LAUNCH_OPTION, '%command%').trim();
+  if (!o || o === '%command%') return null;
+  // Options that start the game or pass a mod list themselves would start it twice or with another list.
+  if (/used_mods\.txt|Warhammer3\.exe|launcher\.exe|twmm\.exe/i.test(o)) {
+    return { options: o, skipped: 'they start the game or pass a mod list themselves' };
+  }
+  const script = o.includes('%command%') ? o.split('%command%').join('"$@"') : `"$@" ${o}`;
+  return { options: o, script };
+}
+
+let systemdRunOk = null;
+/** Whether `systemd-run --user --scope` works here (a user systemd manager and its bus are reachable). */
+function canUseScope() {
+  if (process.platform !== 'linux') return false;
+  if (systemdRunOk == null) {
+    const r = spawnSync('systemd-run', ['--user', '--scope', '--quiet', '--collect', 'true'], { stdio: 'ignore', timeout: 5000, env: cleanEnv() });
+    systemdRunOk = r.status === 0;
+  }
+  return systemdRunOk;
+}
+
+function plan(install, method, { startupArgs = [], launchOptions = true, runtime = true, scope = true, now = Date.now() } = {}) {
   const notes = [];
+  const applied = [];
   if (!install.gameDir) throw new Error('Game folder not found');
   if (method === 'steam') {
     // Steam passes -applaunch arguments on as one command line, so an argument with spaces would be split.
     if (startupArgs.some((a) => /\s/.test(a))) throw new Error('This save name contains spaces, which the Steam launch method cannot pass to the game. Use the Proton (direct) launch method in Settings, or continue a save without spaces in its name.');
     const steamCmd = process.platform === 'win32' ? path.join(install.steamRoot || 'C:\\Program Files (x86)\\Steam', 'steam.exe') : 'steam';
     notes.push('Steam starts the game with its own launch command. Set the launch option shown in Settings, otherwise CA\'s launcher starts and rewrites used_mods.txt.');
-    return { method, cmd: steamCmd, args: ['-applaunch', APP_ID, ...startupArgs, MOD_ARG], cwd: install.gameDir, env: cleanEnv(), notes };
+    return { method, cmd: steamCmd, args: ['-applaunch', APP_ID, ...startupArgs, MOD_ARG], cwd: install.gameDir, env: cleanEnv(), notes, applied: ['Steam applies its own launch options'] };
   }
   if (method === 'direct' || process.platform === 'win32') {
-    return { method: 'direct', cmd: install.exe, args: [...startupArgs, MOD_ARG], cwd: install.gameDir, env: cleanEnv(), notes };
+    return { method: 'direct', cmd: install.exe, args: [...startupArgs, MOD_ARG], cwd: install.gameDir, env: cleanEnv(), notes, applied: [] };
   }
   // Proton
   if (!install.protonDir) throw new Error(`No Proton found for the game (compat tool: ${install.compatTool || 'none set'}). Pick one for the game in Steam, or use the Steam launch method.`);
@@ -122,12 +152,71 @@ function plan(install, method, { startupArgs = [] } = {}) {
     SteamAppId: APP_ID,
     SteamGameId: APP_ID,
   };
-  return { method: 'proton', cmd: proton, args: ['waitforexitandrun', install.exe, ...startupArgs, MOD_ARG], cwd: install.gameDir, env, notes };
+  let cmd = proton;
+  let args = ['waitforexitandrun', install.exe, ...startupArgs, MOD_ARG];
+
+  // Proton builds are made for the Steam Linux Runtime container their toolmanifest names; Steam always
+  // runs them inside it (pressure-vessel), with the libraries they were built and tested against.
+  const rt = runtime ? (install.runtimeOverride !== undefined ? install.runtimeOverride : protonRuntime(install.protonDir, install.steamRoot)) : null;
+  if (rt && rt.entry) {
+    args = [...rt.args.map((a) => a.replace('%verb%', 'waitforexitandrun')), cmd, ...args];
+    cmd = rt.entry;
+    env.STEAM_COMPAT_TOOL_PATHS = [install.protonDir, rt.dir].join(':');
+    applied.push(`Steam Linux Runtime (${rt.name || rt.appId})`);
+  } else if (rt) {
+    notes.push(`The Steam Linux Runtime this Proton build needs (app ${rt.appId}) is not installed, so Proton runs without it. Starting the game once from Steam installs it.`);
+  }
+
+  // The game's own Steam launch options (gamemoderun, mangohud, PROTON_* variables, ...), as Steam applies them.
+  let gamemode = false;
+  if (launchOptions) {
+    const opts = install.launchOptionsOverride !== undefined ? install.launchOptionsOverride : gameLaunchOptions(install.steamRoot);
+    const lo = launchOptionsScript(opts);
+    if (lo && lo.script) {
+      let script = lo.script;
+      // gamemoderun preloads a library that loads libgamemode.so, which the Steam Linux Runtime container does
+      // not have: inside it gamemode never switches on (Steam has the same problem). Warloader3 registers the
+      // game with gamemoded from outside instead, once the game process is up.
+      if (rt && rt.entry && new RegExp(GAMEMODERUN.source).test(script)) {
+        script = script.replace(GAMEMODERUN, '$1');
+        gamemode = true;
+      }
+      args = ['-c', script, 'sh', cmd, ...args];
+      cmd = '/bin/sh';
+      applied.push(`Steam launch options: ${lo.options}`);
+      if (gamemode) applied.push('gamemode (registered by Warloader3; gamemoderun cannot reach it inside the runtime)');
+    } else if (lo && lo.skipped) {
+      notes.push(`Your Steam launch options were not used because ${lo.skipped}: ${lo.options}`);
+    }
+  }
+
+  // A systemd scope of its own: the game is not counted as part of Warloader3 (memory, CPU) and nothing
+  // that happens to Warloader3 can take the game down with it.
+  if (scope && canUseScope()) {
+    args = ['--user', '--scope', '--quiet', '--collect', `--unit=warhammer3-${now}`, '--description=Total War: WARHAMMER III', '--', cmd, ...args];
+    cmd = 'systemd-run';
+    applied.push('own systemd scope');
+  }
+  return { method: 'proton', cmd, args, cwd: install.gameDir, env, notes, applied, gamemode };
+}
+
+const GAMEMODERUN = /(^|[\s;&|(])(?:\S*\/)?gamemoderun(?=\s)\s*/g;
+
+/** Ask gamemoded to switch gamemode on for a running process (it switches off when that process ends). */
+function requestGamemode(pid) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok) => { if (!done) { done = true; resolve(ok); } };
+    const child = spawn('gamemoded', [`-r${pid}`], { stdio: 'ignore', env: cleanEnv() });
+    child.once('error', () => finish(false));
+    child.once('exit', (code) => finish(code === 0));
+    setTimeout(() => finish(false), 10000).unref();
+  });
 }
 
 /** Start the game. Output goes to `logFile`. Resolves once the process has been spawned. */
-function launch(install, method, { logFile, dryRun = false, startupArgs = [] } = {}) {
-  const p = plan(install, method, { startupArgs });
+function launch(install, method, { logFile, dryRun = false, startupArgs = [], launchOptions = true, runtime = true, scope = true } = {}) {
+  const p = plan(install, method, { startupArgs, launchOptions, runtime, scope });
   if (p.method !== 'steam' && !steamRunning()) {
     p.notes.push('Steam is not running; the game needs it for Workshop and achievements. Start Steam first if the game exits right away.');
   }
@@ -212,4 +301,4 @@ async function startSteam(install, { timeoutMs = 90000, settleMs = 10000, onStat
   return { started: true };
 }
 
-module.exports = { campaignLoadArgs, closeGame, gamePids, cleanEnv, startSteam, plan, launch, steamRunning, gameRunning, STEAM_LAUNCH_OPTION, MOD_ARG };
+module.exports = { requestGamemode, launchOptionsScript, campaignLoadArgs, closeGame, gamePids, cleanEnv, startSteam, plan, launch, steamRunning, gameRunning, STEAM_LAUNCH_OPTION, MOD_ARG };

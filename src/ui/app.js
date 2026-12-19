@@ -446,10 +446,17 @@ function statusCell(e, m) {
   return '<span class="sev ok">OK</span>';
 }
 
+const fileUrl = (p) => `file://${encodeURI(p).replace(/#/g, '%23').replace(/\?/g, '%3F')}`;
+/** Small image for the table: the cached thumbnail, or Steam's CDN scaled down; never the full preview. */
 function thumbFor(m) {
   if (!m) return '<div class="thumb blank">—</div>';
-  const src = m.preview ? `file://${encodeURI(m.preview).replace(/#/g, '%23').replace(/\?/g, '%3F')}` : m.previewUrl;
-  return src ? `<img class="thumb" loading="lazy" src="${esc(src)}" alt="">` : '<div class="thumb blank">PACK</div>';
+  const cdn = m.previewUrl && `${m.previewUrl}${m.previewUrl.includes('?') ? '&' : '?'}imw=160&imh=90&ima=fit&impolicy=Letterbox&imcolor=%23000000&letterbox=false`;
+  let src = null;
+  if (m.thumb) src = fileUrl(m.thumb);
+  else if (m.preview && m.thumb == null) return '<div class="thumb blank"></div>'; // thumbnail still being made
+  else if (cdn) src = cdn; // no local preview, or one Warloader3 cannot shrink (GIF): Steam's scaled, still copy
+  else if (m.preview) src = fileUrl(m.preview);
+  return src ? `<img class="thumb" loading="lazy" decoding="async" src="${esc(src)}" alt="">` : '<div class="thumb blank">PACK</div>';
 }
 
 function renderMods() {
@@ -763,7 +770,7 @@ function renderDetail() {
   const m = modFor(e);
   const issues = ((S.analysis && S.analysis.issues) || []).filter((i) => keyOf(i.mod) === S.selected);
   const conflicts = ((S.analysis && S.analysis.conflicts) || []).filter((c) => keyOf(c.winner) === S.selected || keyOf(c.loser) === S.selected);
-  const img = m && (m.preview ? `file://${encodeURI(m.preview).replace(/#/g, '%23').replace(/\?/g, '%3F')}` : m.previewUrl);
+  const img = m && (m.preview ? fileUrl(m.preview) : m.previewUrl);
   panel.hidden = false;
   panel.innerHTML = `
     <button class="close" id="detailClose" aria-label="Close details">✕</button>
@@ -946,11 +953,16 @@ async function renderSettings() {
       <h3>How Warloader3 starts the game</h3>
       <p>Warloader3 writes <span class="mono">used_mods.txt</span> itself and starts <span class="mono">Warhammer3.exe used_mods.txt;</span> directly. CA's launcher is skipped, so it cannot overwrite your list.</p>
       ${linux ? `
-      <label class="radio"><input type="radio" name="lm" value="proton" ${method === 'proton' ? 'checked' : ''}><div><b>Proton, direct (recommended)</b><span>Runs the game with the Proton build Steam uses for it (${esc(inst.compatTool || 'none found')}), in its own prefix. Steam must be running.</span></div></label>
+      <label class="radio"><input type="radio" name="lm" value="proton" ${method === 'proton' ? 'checked' : ''}><div><b>Proton, direct (recommended)</b><span>Runs the game with the Proton build Steam uses for it (${esc(inst.compatTool || 'none found')}), in its own prefix, with the game's Steam launch options and inside the Steam Linux Runtime, like Steam. Steam must be running.</span></div></label>
       <label class="radio"><input type="radio" name="lm" value="steam" ${method === 'steam' ? 'checked' : ''}><div><b>Through Steam</b><span>Calls <span class="mono">steam -applaunch 1142710</span>. Needs the launch option below in the game's Steam properties, or CA's launcher starts instead.</span></div></label>
       <div class="codebox" id="steamOpt">${esc(st.steamLaunchOption)}<button class="btn outline sm" id="copyOpt">Copy</button></div>` : `
       <label class="radio"><input type="radio" name="lm" value="direct" ${method === 'direct' ? 'checked' : ''}><div><b>Direct</b><span>Starts Warhammer3.exe from the game folder. Steam must be running.</span></div></label>
       <label class="radio"><input type="radio" name="lm" value="steam" ${method === 'steam' ? 'checked' : ''}><div><b>Through Steam</b><span>Calls steam.exe -applaunch 1142710. Needs a launch option that skips CA's launcher.</span></div></label>`}
+      ${linux && method === 'proton' ? `
+      <label class="check"><input type="checkbox" id="sLaunchOpts" ${st.settings.steamLaunchOptions !== false ? 'checked' : ''}> Use the game's Steam launch options (<span class="mono">gamemoderun</span>, <span class="mono">mangohud</span>, <span class="mono">PROTON_*</span> variables…), as Steam does</label>
+      <label class="check"><input type="checkbox" id="sRuntime" ${st.settings.steamRuntime !== false ? 'checked' : ''}> Run Proton inside the Steam Linux Runtime it was built for, as Steam does (recommended)</label>` : ''}
+      ${info && info.planned && info.planned.applied && info.planned.applied.length ? `<ul class="plain applied">${info.planned.applied.map((a) => `<li>✓ ${esc(a)}</li>`).join('')}</ul>` : ''}
+      ${info && info.planned && info.planned.notes && info.planned.notes.length ? `<p style="color:var(--warn)">${info.planned.notes.map(esc).join('<br>')}</p>` : ''}
       ${info && info.planned ? `<p class="muted">Command: <span class="mono">${esc([info.planned.cmd, ...info.planned.args].join(' '))}</span></p>` : ''}
       ${info && info.error ? `<p style="color:var(--err)">${esc(info.error)}</p>` : ''}
       <p class="muted">Steam is ${info && info.steamRunning ? '<b style="color:var(--info)">running</b>' : '<b style="color:var(--warn)">not running</b>'}.${st.dryLaunch ? ' <b style="color:var(--warn)">Dry-run mode: the game is not actually started (WARLOADER_DRY_LAUNCH=1).</b>' : ''}</p>
@@ -1024,6 +1036,8 @@ async function renderSettings() {
   setNum('sSaveSets', 'saveBackupSets', 1, 50);
   $('#sSaves').onchange = async (ev) => { S.state.settings = await api(wl.setSettings, { backupSaves: ev.target.checked }); };
   if ($('#sSteam')) $('#sSteam').onchange = async (ev) => { S.state.settings = await api(wl.setSettings, { startSteam: ev.target.checked }); };
+  if ($('#sLaunchOpts')) $('#sLaunchOpts').onchange = async (ev) => { S.state.settings = await api(wl.setSettings, { steamLaunchOptions: ev.target.checked }); renderSettings(); };
+  if ($('#sRuntime')) $('#sRuntime').onchange = async (ev) => { S.state.settings = await api(wl.setSettings, { steamRuntime: ev.target.checked }); renderSettings(); };
   $('#openLog').onclick = () => api(wl.openPath, st.logFile.replace(/[\\/][^\\/]+$/, '')).catch(fail);
 
   $$('input[name="lm"]').forEach((r) => (r.onchange = async () => {
@@ -2011,6 +2025,13 @@ function wire() {
   });
   $$('.nav').forEach((b) => (b.onclick = () => showView(b.dataset.view)));
   wl.onGameExited(onGameExited);
+  wl.onThumbs((map) => {
+    for (const [key, thumb] of Object.entries(map || {})) { // '' = could not be made
+      const m = S.mods.get(key);
+      if (m) m.thumb = thumb;
+    }
+    if (S.view === 'mods') renderMods();
+  });
   wl.onGameStarted((p) => toast(p && p.preflight ? 'Warhammer III is running (pre-flight check: wait for the main menu).' : 'Warhammer III is running.'));
   wl.onLaunchStatus((p) => toast(esc(p.text)));
   wl.onPreflightPassed((p) => toast(`Pre-flight: ${esc(p.how)}. Closing the game…`));

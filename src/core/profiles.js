@@ -11,6 +11,8 @@ const DEFAULT_SETTINGS = {
   gameDir: '',
   steamRoot: '',
   startSteam: true, // start the Steam client before launching when it is not running
+  steamLaunchOptions: true, // Proton method: apply the game's Steam launch options (gamemoderun, mangohud, ...)
+  steamRuntime: true, // Proton method: run Proton inside the Steam Linux Runtime it was built for
   backupSaves: true, // copy the newest saves before the game starts with a different mod set
   saveBackupCount: 3,
   saveBackupSets: 5,
