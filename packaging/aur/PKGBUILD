@@ -1,6 +1,6 @@
 # Maintainer: TheMagistrateofMordor
 pkgname=warloader3
-pkgver=0.7.1
+pkgver=0.8.0
 pkgrel=1
 pkgdesc='Mod manager for Total War: WARHAMMER III (Steam + Proton): profiles, load order, compatibility checks'
 arch=('any')

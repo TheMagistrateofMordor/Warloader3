@@ -11,7 +11,7 @@ const { parseUsedMods, buildUsedMods, writeUsedMods } = require('../src/core/use
 const { parseVdf, get } = require('../src/core/vdf');
 const { effectiveOrder, sortSmart } = require('../src/core/sort');
 const { analyze } = require('../src/core/analysis');
-const { reconcile } = require('../src/core/profiles');
+const { reconcile, usageByPack } = require('../src/core/profiles');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'warloader3-test-'));
 
@@ -556,4 +556,14 @@ test('Proton launch tells Proton the library folders, so it maps drive S:', () =
   // Proton's own test: a library path that is part of the install path
   assert.ok(p.env.STEAM_COMPAT_LIBRARY_PATHS.split(':').some((l) => p.env.STEAM_COMPAT_INSTALL_PATH.includes(l)));
   fs.rmSync(dir, { recursive: true });
+});
+
+test('usageByPack lists the profiles that enable each pack', () => {
+  const u = usageByPack({
+    Zeta: { entries: [{ pack: 'A.pack', enabled: true }, { pack: 'b.pack', enabled: false }] },
+    alpha: { entries: [{ pack: 'a.pack', enabled: true }, { pack: 'C.pack', enabled: true }, { pack: 'a.pack', enabled: true }] },
+    empty: {},
+  });
+  assert.deepStrictEqual(u, { 'a.pack': ['alpha', 'Zeta'], 'c.pack': ['alpha'] });
+  assert.deepStrictEqual(usageByPack(null), {});
 });

@@ -149,4 +149,21 @@ function fromUsedMods(used, mods, workshopDirs = {}) {
   return reconcile(entries, mods).map((e) => ({ ...e, isNew: false }));
 }
 
-module.exports = { Store, reconcile, fromUsedMods, compareNames, normalizeEntries, DEFAULT_SETTINGS };
+/**
+ * Which profiles enable each pack: { packKey: [profile names] }, names sorted.
+ * Packs that are only listed disabled do not appear.
+ */
+function usageByPack(profiles) {
+  const out = {};
+  for (const name of Object.keys(profiles || {}).sort(compareNames)) {
+    for (const e of (profiles[name] && profiles[name].entries) || []) {
+      if (!e || !e.enabled || !e.pack) continue;
+      const k = String(e.pack).toLowerCase();
+      if (!out[k]) out[k] = [];
+      if (!out[k].includes(name)) out[k].push(name);
+    }
+  }
+  return out;
+}
+
+module.exports = { Store, reconcile, fromUsedMods, compareNames, normalizeEntries, usageByPack, DEFAULT_SETTINGS };

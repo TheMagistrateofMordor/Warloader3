@@ -5,7 +5,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { Worker } = require('worker_threads');
 
-const { Store, reconcile, fromUsedMods, normalizeEntries } = require('../core/profiles');
+const { Store, reconcile, fromUsedMods, normalizeEntries, usageByPack } = require('../core/profiles');
 const { analyze } = require('../core/analysis');
 const { sortAlphabetical, sortSmart, effectiveOrder } = require('../core/sort');
 const { buildUsedMods, readUsedMods, writeUsedMods } = require('../core/usedmods');
@@ -144,6 +144,7 @@ function stateView() {
     platform: process.platform,
     settings: store.settings,
     profiles: store.profileNames(),
+    usage: usageByPack(store.state.profiles),
     active: store.state.activeProfile ? profileView(store.state.activeProfile) : null,
     categories: CATEGORIES,
     install,

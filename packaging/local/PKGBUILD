@@ -3,7 +3,7 @@
 #   cd packaging/local && makepkg -sf
 # and install the result with: sudo pacman -U warloader3-*.pkg.tar.zst
 pkgname=warloader3
-pkgver=0.7.1
+pkgver=0.8.0
 pkgrel=1
 pkgdesc='Mod manager for Total War: WARHAMMER III (Steam + Proton): profiles, load order, compatibility checks, crash hunt'
 arch=('any')

@@ -27,7 +27,11 @@ Warloader3 reads your installation directly (packs, Workshop folders, Steam's ow
 - Drag and drop, *Move to top/bottom*, *Set position…*. With auto-sort on, a dragged mod is pinned where you drop it.
 - **A–Z**: plain alphabetical once (turns auto-sort off for a fully manual order).
 - Shows where the game itself moves a pack. Checked against `logs/modified.log`: the game loads the list in order, but pulls a mod's declared dependencies in front of it.
-- View sorting by name, category, size, update date or problems, without touching the real order.
+- **Sortable columns**: click a column header (On, Mod, Workshop ID, Category, Size, Updated, Status) to sort by it, click again to reverse; `#` goes back to the load order. Sorting only changes the view, never the real order, and is remembered between starts.
+- **Right-click menu** on every mod: enable/disable, move to top/bottom, set position, unpin, Workshop page, open folder, copy pack name or Workshop link, enable the dependencies that are off, and *Only this mod (and what it needs)* to try one mod on its own (undo with `Ctrl+Z`).
+- **Disk use**: the summary shows the total size of the shown and of the enabled packs; the *Large (≥ 500 MB)* filter finds the big ones.
+- **Unused in all profiles**: mods that no profile enables, candidates to unsubscribe. The detail panel lists the profiles that use a mod.
+- **Copy list**: the enabled mods in load order with their Workshop links, as plain text (chat, Discord), a Markdown list, or bare Workshop ids, to share a mod set for multiplayer.
 
 **Compatibility checks** (all run on every change)
 
@@ -153,7 +157,7 @@ Ideas for next versions, roughly by value:
 5. **Pack inspector.** Browse a pack's files, table versions and scripts; open in RPFM.
 6. **Native-code allowlist.** Per mod approve or block DLL-loading scripts; offer to remove orphaned DLLs from the game folder (with confirmation).
 7. **CLI and tray.** `warloader3 launch --profile "Campaign"` for Steam launch options and scripts; tray icon with quick profile switch.
-8. **Profile sharing.** Share a profile as a short code to paste in chat (the export file already carries the Workshop ids), and subscribe to all missing mods of an imported profile in one go (multiplayer).
+8. **Profile sharing.** Share a profile as a short code to paste in chat (*Copy list* already copies the Workshop links), and subscribe to all missing mods of an imported profile in one go (multiplayer).
 9. **Profile compare.** Two profiles side by side: which mods differ, which are in another order.
 10. **Windows polish & Flatpak.** Test matrix for Windows, Flatpak Steam and multiple libraries; signed builds; AUR publication once the repo is public.
 
@@ -179,6 +183,8 @@ Warloader3 schrijft `used_mods.txt` zelf, met een back-up van het vorige bestand
 **Geschiedenis & saves**: elke versie van `used_mods.txt` die Warloader3 verving blijft bewaard; je kunt hem vergelijken met je profiel, terugzetten als profiel of terugschrijven. Voordat het spel start met een andere mod-set maakt Warloader3 een back-up van je nieuwste saves. Bij elke save zie je met welk profiel en hoeveel mods hij gespeeld is, en met één klik maak je een profiel met precies die mods. Draait Steam niet, dan start Warloader3 het eerst.
 
 **Voor je speelt**: *Continue* start het spel direct in je nieuwste save, en waarschuwt als die save met andere mods gespeeld is. Bovenaan de laadvolgorde zie je welke mods sinds je laatste speelsessie zijn bijgewerkt; de crash hunt kan dan alleen die mods verdenken. De **pre-flight check** start het spel met je nieuwe mod-set tot het hoofdmenu en sluit het weer, zodat een crash bij het opstarten opvalt voordat je een campagne laadt.
+
+**De lijst sorteren en opruimen**: klik op een kolomkop (aan/uit, naam, Workshop-ID, categorie, grootte, datum, status) om daarop te sorteren, nog een keer om om te draaien; `#` zet de laadvolgorde terug. Met de rechtermuisknop op een mod zet je hem aan of uit, verplaats je hem, kopieer je de Workshop-link, zet je uitgeschakelde afhankelijkheden aan of probeer je *alleen deze mod* (met `Ctrl+Z` terug). Het filter *Unused in all profiles* toont mods die in geen enkel profiel aan staan, *Large* de packs van 500 MB en meer. *Copy list* kopieert je actieve mods met Workshop-links, handig om een mod-set voor multiplayer te delen.
 
 **Profielen exporteren en importeren**: één profiel of alle profielen als JSON-bestand, of een willekeurige `used_mods.txt`. Op een andere pc zie je welke mods daar nog ontbreken, met een knop naar hun Workshop-pagina.
 

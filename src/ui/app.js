@@ -15,6 +15,7 @@ const S = {
   status: 'all',
   cats: new Set(),
   viewSort: 'order',
+  sortDir: 1, // 1 = the column's natural direction (A–Z, largest, newest, problems first), -1 = reversed
   selected: null,
   undo: [],
   autoSort: true,
@@ -27,6 +28,28 @@ const S = {
 // ---------- helpers ----------
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const keyOf = (pack) => pack.toLowerCase();
+const SORT_KEYS = ['order', 'name', 'enabled', 'workshop', 'category', 'size', 'updated', 'status'];
+const SORT_LABEL = { order: 'load order', name: 'name', enabled: 'on/off', workshop: 'Workshop ID', category: 'category', size: 'size', updated: 'last update', status: 'status' };
+function loadSortPref() {
+  try {
+    const p = JSON.parse(localStorage.getItem('wl.sort') || 'null');
+    if (p && SORT_KEYS.includes(p.by)) { S.viewSort = p.by; S.sortDir = p.dir === -1 ? -1 : 1; }
+  } catch { /* ignore a broken preference */ }
+}
+function setSort(by, dir = 1) {
+  S.viewSort = SORT_KEYS.includes(by) ? by : 'order';
+  S.sortDir = S.viewSort === 'order' ? 1 : dir;
+  try { localStorage.setItem('wl.sort', JSON.stringify({ by: S.viewSort, dir: S.sortDir })); } catch { /* storage full or off */ }
+  renderMods();
+}
+const LARGE_PACK = 500 * 1024 * 1024;
+/** Profiles that enable this pack, with the active profile's unsaved changes taken into account. */
+function profilesUsing(key) {
+  const active = S.state && S.state.active && S.state.active.name;
+  const names = ((S.state && S.state.usage && S.state.usage[key]) || []).filter((n) => n !== active);
+  if (active && S.entries.some((e) => e.enabled && keyOf(e.pack) === key)) names.push(active);
+  return names.sort((a, b) => a.localeCompare(b));
+}
 function fmtSize(n) {
   if (n == null) return '—';
   if (n < 1024) return `${n} B`;
@@ -382,6 +405,8 @@ function filteredRows() {
     if (S.status === 'new' && !e.isNew) return false;
     if (S.status === 'recent' && !(m && m.timeUpdated > weekAgo)) return false;
     if (S.status === 'sinceplay' && !(S.updates && S.updates.keys.has(keyOf(e.pack)))) return false;
+    if (S.status === 'unused' && (!m || profilesUsing(keyOf(e.pack)).length)) return false;
+    if (S.status === 'large' && !(m && m.packSize >= LARGE_PACK)) return false;
     if (S.cats.size) {
       const cs = (m && m.categories) || [];
       if (!(cs.length ? cs.some((c) => S.cats.has(c)) : S.cats.has('—'))) return false;
@@ -393,14 +418,19 @@ function filteredRows() {
     return true;
   });
   const sevRank = { error: 0, warn: 1, info: 2 };
+  const name = (r) => displayName(r.m, r.e);
+  const statusRank = (r) => (!r.m ? -1 : !r.e.enabled ? 4 : sevRank[perMod[keyOf(r.e.pack)]] ?? 3);
+  // Each comparator sorts in the column's natural direction; ties fall back to load order.
   const by = {
-    name: (a, b) => displayName(a.m, a.e).localeCompare(displayName(b.m, b.e)),
-    category: (a, b) => ((a.m && a.m.categories[0]) || '~').localeCompare((b.m && b.m.categories[0]) || '~') || a.i - b.i,
+    name: (a, b) => name(a).localeCompare(name(b), undefined, { sensitivity: 'base', numeric: true }),
+    enabled: (a, b) => Number(b.e.enabled) - Number(a.e.enabled),
+    workshop: (a, b) => (a.e.workshopId ? 0 : 1) - (b.e.workshopId ? 0 : 1) || String(a.e.workshopId || '').localeCompare(String(b.e.workshopId || ''), undefined, { numeric: true }),
+    category: (a, b) => ((a.m && a.m.categories[0]) || '~').localeCompare((b.m && b.m.categories[0]) || '~'),
     size: (a, b) => ((b.m && b.m.packSize) || 0) - ((a.m && a.m.packSize) || 0),
     updated: (a, b) => ((b.m && b.m.timeUpdated) || 0) - ((a.m && a.m.timeUpdated) || 0),
-    status: (a, b) => (sevRank[perMod[keyOf(a.e.pack)]] ?? (a.m ? 3 : -1)) - (sevRank[perMod[keyOf(b.e.pack)]] ?? (b.m ? 3 : -1)) || a.i - b.i,
+    status: (a, b) => statusRank(a) - statusRank(b),
   }[S.viewSort];
-  if (by) out = [...out].sort(by);
+  if (by) out = [...out].sort((a, b) => S.sortDir * by(a, b) || a.i - b.i);
   return out;
 }
 
@@ -430,6 +460,7 @@ function renderMods() {
   S.entries.forEach((e) => { if (e.enabled) enabledPosMap.set(keyOf(e.pack), ++enabledPos); });
   const draggable = S.viewSort === 'order';
   $('#modsTable').classList.toggle('nosort', !draggable);
+  renderSortHeaders();
   $('#modsBody').innerHTML = rows
     .map(({ e, i, m }) => {
       const k = keyOf(e.pack);
@@ -457,11 +488,32 @@ function renderMods() {
 
   const enabled = S.entries.filter((e) => e.enabled).length;
   const missing = S.entries.filter((e) => e.enabled && !modFor(e)).length;
+  const sizeOf = (list) => list.reduce((t, e) => t + ((modFor(e) || {}).packSize || 0), 0);
+  const enabledSize = sizeOf(S.entries.filter((e) => e.enabled));
+  const shownSize = rows.reduce((t, r) => t + ((r.m && r.m.packSize) || 0), 0);
   $('#modsSummary').innerHTML = `
-    <div class="stat"><span class="eyebrow">Shown</span><b>${rows.length}</b></div>
-    <div class="stat"><span class="eyebrow">Enabled</span><b>${enabled}</b></div>
+    <div class="stat"><span class="eyebrow">Shown</span><b>${rows.length}</b><span class="muted sub">${fmtSize(shownSize)}</span></div>
+    <div class="stat"><span class="eyebrow">Enabled</span><b>${enabled}</b><span class="muted sub" title="Total size of the enabled packs">${fmtSize(enabledSize)}</span></div>
     <div class="stat"><span class="eyebrow">Missing</span><b style="color:${missing ? 'var(--err)' : 'inherit'}">${missing}</b></div>`;
   $('#navModsCount').textContent = `${enabled}`;
+}
+
+function renderSortHeaders() {
+  $('#viewSort').value = S.viewSort;
+  const isAsc = (col) => (['name', 'category', 'workshop', 'order'].includes(col) ? S.sortDir === 1 : S.sortDir === -1);
+  const dirBtn = $('#sortDirBtn');
+  dirBtn.disabled = S.viewSort === 'order';
+  dirBtn.textContent = S.viewSort === 'order' || isAsc(S.viewSort) ? '▲' : '▼';
+  dirBtn.title = S.viewSort === 'order' ? 'The load order cannot be reversed' : `Reverse: sorted by ${SORT_LABEL[S.viewSort]}${S.sortDir === 1 ? '' : ', reversed'}`;
+  for (const th of $$('#modsTable th[data-col]')) {
+    const on = th.dataset.col === S.viewSort;
+    th.classList.toggle('sorted', on);
+    // natural directions: name/category/workshop ascend, the rest put the "most" first
+    const asc = isAsc(th.dataset.col);
+    if (on) th.setAttribute('aria-sort', asc ? 'ascending' : 'descending');
+    else th.removeAttribute('aria-sort');
+    $('.arrow', th).textContent = on && th.dataset.col !== 'order' ? (asc ? '▲' : '▼') : '';
+  }
 }
 
 function renderNavCounts() {
@@ -533,6 +585,164 @@ function moveEntry(from, to, after) {
   });
 }
 
+// ---------- copy mod list ----------
+function workshopUrl(id) {
+  return `https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`;
+}
+async function copyModList() {
+  const enabled = S.entries.filter((e) => e.enabled);
+  if (!enabled.length) { toast('No enabled mods to copy.'); return; }
+  const fmt = await dialog({
+    title: 'Copy mod list',
+    body: `<p>${enabled.length} enabled mod${enabled.length === 1 ? '' : 's'} of <b>${esc((S.state.active && S.state.active.name) || 'this profile')}</b>, in load order.</p>
+      <div class="radio-list">
+        <label><input type="radio" name="copyFmt" value="text" checked> Plain text with Workshop links (chat, Discord)</label>
+        <label><input type="radio" name="copyFmt" value="md"> Markdown list with links (Reddit, GitHub)</label>
+        <label><input type="radio" name="copyFmt" value="ids"> Workshop ids only, one per line</label>
+      </div>`,
+    buttons: [
+      { label: 'Cancel', value: null },
+      { label: 'Copy', kind: 'primary', value: (d) => ($('input[name="copyFmt"]:checked', d) || {}).value || 'text' },
+    ],
+  });
+  if (!fmt) return;
+  const lines = enabled.map((e, n) => {
+    const m = modFor(e);
+    const title = displayName(m, e);
+    if (fmt === 'ids') return e.workshopId || null;
+    if (fmt === 'md') return e.workshopId ? `${n + 1}. [${title.replace(/([[\]])/g, '\\$1')}](${workshopUrl(e.workshopId)})` : `${n + 1}. ${title} (local: ${e.pack})`;
+    return e.workshopId ? `${n + 1}. ${title} - ${workshopUrl(e.workshopId)}` : `${n + 1}. ${title} (local: ${e.pack})`;
+  }).filter(Boolean);
+  const local = enabled.filter((e) => !e.workshopId).length;
+  const head = fmt === 'ids' ? [] : [`Total War: WARHAMMER III - ${(S.state.active && S.state.active.name) || 'mod list'} (${enabled.length} mods)`, ''];
+  try {
+    await api(wl.copyText, [...head, ...lines].join('\n'));
+    toast(`Copied ${lines.length} mod${lines.length === 1 ? '' : 's'}.${local ? ` ${local} local mod${local === 1 ? ' has' : 's have'} no Workshop link${fmt === 'ids' ? ' and ' + (local === 1 ? 'was' : 'were') + ' left out' : ''}.` : ''}`);
+  } catch (e) { fail(e); }
+}
+
+// ---------- context menu ----------
+function closeContextMenu() {
+  const menu = $('#ctxMenu');
+  if (menu) menu.hidden = true;
+}
+function setupContextMenu() {
+  const menu = $('#ctxMenu');
+  $('#modsBody').addEventListener('contextmenu', (ev) => {
+    const tr = ev.target.closest('tr');
+    if (!tr) return;
+    ev.preventDefault();
+    const i = Number(tr.dataset.i);
+    const e = S.entries[i];
+    const m = modFor(e);
+    const k = keyOf(e.pack);
+    if (S.selected !== k) openDetail(k);
+    const order = S.viewSort === 'order';
+    const item = (act, label, extra = '') => `<button role="menuitem" data-ctx="${act}" ${extra}>${label}</button>`;
+    menu.innerHTML = [
+      item('toggle', e.enabled ? 'Disable' : 'Enable', m || e.enabled ? '' : 'disabled'),
+      e.enabled ? item('top', 'Move to top') + item('bottom', 'Move to bottom') + item('pos', 'Set position…') : '',
+      e.pin && S.autoSort ? item('unpin', `Unpin #${e.pin}`) : '',
+      '<hr>',
+      e.workshopId ? item('ws', 'Open Workshop page ↗') : '',
+      m ? item('folder', 'Open folder') : '',
+      item('copyName', 'Copy pack name'),
+      e.workshopId ? item('copyLink', 'Copy Workshop link') : '',
+      '<hr>',
+      item('solo', 'Only this mod (and what it needs)', m ? 'title="Disable every other mod; keeps the packs this mod declares as dependencies"' : 'disabled'),
+      (() => {
+        const off = [...dependencyKeys(k)].filter((dk) => S.entries.some((x) => keyOf(x.pack) === dk && !x.enabled && modFor(x))).length;
+        return off ? item('deps', `Enable ${off} missing dependenc${off === 1 ? 'y' : 'ies'}`) : '';
+      })(),
+    ].join('').replace(/(<hr>)+$/, '').replace(/(<hr>){2,}/g, '<hr>');
+    if (!order) for (const b of $$('[data-ctx="top"],[data-ctx="bottom"],[data-ctx="pos"]', menu)) { b.disabled = true; b.title = 'Switch the view to Load order to move mods'; }
+    menu.hidden = false;
+    const r = menu.getBoundingClientRect();
+    menu.style.left = `${Math.min(ev.clientX, window.innerWidth - r.width - 8)}px`;
+    menu.style.top = `${Math.min(ev.clientY, window.innerHeight - r.height - 8)}px`;
+    menu.dataset.key = k;
+    ($('button:not(:disabled)', menu) || menu).focus();
+  });
+  menu.addEventListener('click', async (ev) => {
+    const b = ev.target.closest('[data-ctx]');
+    if (!b || b.disabled) return;
+    ev.stopPropagation();
+    closeContextMenu();
+    const k = menu.dataset.key;
+    const i = S.entries.findIndex((x) => keyOf(x.pack) === k);
+    if (i < 0) return;
+    const e = S.entries[i];
+    try {
+      switch (b.dataset.ctx) {
+        case 'toggle': change(() => { e.enabled = !e.enabled; if (!e.enabled) delete e.pin; }); break;
+        case 'top': placeAt(k, 1); break;
+        case 'bottom': placeAt(k, S.entries.filter((x) => x.enabled).length); break;
+        case 'pos': {
+          const v = await prompt('Load order position', `Position for ${e.pack} (1 = top, highest priority)`, String(enabledPosition(k)));
+          if (v && Number(v) > 0) placeAt(k, Number(v));
+          break;
+        }
+        case 'unpin': unpin(k); break;
+        case 'ws': await api(wl.openWorkshop, e.workshopId); break;
+        case 'folder': await api(wl.openPath, modFor(e).dir); break;
+        case 'copyName': await api(wl.copyText, e.pack); toast(`Copied <b>${esc(e.pack)}</b>.`); break;
+        case 'copyLink': await api(wl.copyText, workshopUrl(e.workshopId)); toast('Copied the Workshop link.'); break;
+        case 'solo': soloMod(k); break;
+        case 'deps': enableDependencies(k); break;
+      }
+    } catch (err) { fail(err); }
+  });
+  menu.addEventListener('keydown', (ev) => {
+    const items = $$('button:not(:disabled)', menu);
+    const at = items.indexOf(document.activeElement);
+    // keep Space/Enter/arrows away from the table's shortcuts
+    if (ev.key !== 'Tab') ev.stopPropagation();
+    if (ev.key === 'Escape') closeContextMenu();
+    else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      const n = items.length;
+      items[(at + (ev.key === 'ArrowDown' ? 1 : -1) + n) % n].focus();
+    }
+  });
+  document.addEventListener('click', (ev) => { if (!ev.target.closest('#ctxMenu')) closeContextMenu(); });
+  window.addEventListener('blur', closeContextMenu);
+  $('#main').addEventListener('scroll', closeContextMenu, { passive: true });
+}
+
+/** Packs a mod needs, recursively, as keys of entries in this profile. */
+function dependencyKeys(key, seen = new Set()) {
+  const e = S.entries.find((x) => keyOf(x.pack) === key);
+  const m = e && modFor(e);
+  for (const d of (m && m.dependencies) || []) {
+    const dk = keyOf(d);
+    if (seen.has(dk) || !S.entries.some((x) => keyOf(x.pack) === dk)) continue;
+    seen.add(dk);
+    dependencyKeys(dk, seen);
+  }
+  return seen;
+}
+function enableDependencies(key) {
+  const deps = dependencyKeys(key);
+  const off = S.entries.filter((x) => deps.has(keyOf(x.pack)) && !x.enabled && modFor(x));
+  if (!off.length) { toast('Its dependencies are already enabled.'); return; }
+  change(() => { for (const x of off) x.enabled = true; });
+  toast(`Enabled ${off.length} dependenc${off.length === 1 ? 'y' : 'ies'}: ${off.map((x) => `<b>${esc(displayName(modFor(x), x))}</b>`).join(', ')}.`);
+}
+function soloMod(key) {
+  const keep = dependencyKeys(key);
+  keep.add(key);
+  const before = S.entries.filter((x) => x.enabled).length;
+  change(() => {
+    for (const x of S.entries) {
+      const on = keep.has(keyOf(x.pack)) && !!modFor(x);
+      if (x.enabled && !on) delete x.pin;
+      x.enabled = on;
+    }
+  });
+  const now = S.entries.filter((x) => x.enabled).length;
+  toast(`Only this mod${now > 1 ? ` and ${now - 1} dependenc${now === 2 ? 'y' : 'ies'}` : ''} enabled (was ${before}). <b>Undo</b> with Ctrl+Z.`);
+}
+
 // ---------- detail panel ----------
 function openDetail(key) {
   S.selected = key;
@@ -580,6 +790,7 @@ function renderDetail() {
       <dt>Files</dt><dd>${m.fileCount} · ${m.dbTables} DB table${m.dbTables === 1 ? '' : 's'}</dd>
       <dt>Requires</dt><dd>${m.dependencies.length ? m.dependencies.map(esc).join('<br>') : '—'}</dd>
       ${m.subscriptions ? `<dt>Subscribers</dt><dd>${m.subscriptions.toLocaleString()}</dd>` : ''}` : ''}
+      <dt>Profiles</dt><dd>${(() => { const ps = profilesUsing(S.selected); return ps.length ? ps.map(esc).join('<br>') : '<span class="muted">Not enabled in any profile</span>'; })()}</dd>
     </dl>
     ${issues.length ? `<div><p class="eyebrow">Issues</p><ul class="plain">${issues.map((i) => `<li><span class="sev ${i.severity}">${esc(i.title)}</span><div class="muted" style="margin:3px 0 0 13px">${esc(i.detail || '')}</div></li>`).join('')}</ul></div>` : ''}
     ${conflicts.length ? `<div><p class="eyebrow">Overwrite conflicts</p><ul class="plain">${conflicts.slice(0, 12).map((c) => `<li>${keyOf(c.winner) === S.selected ? `Wins over <b>${esc(c.loser)}</b>` : `Loses to <b>${esc(c.winner)}</b>`} <span class="muted">· ${c.count} file${c.count === 1 ? '' : 's'}</span></li>`).join('')}</ul></div>` : ''}
@@ -1829,7 +2040,17 @@ function wire() {
     b.classList.toggle('active');
     renderMods();
   };
-  $('#viewSort').onchange = (ev) => { S.viewSort = ev.target.value; renderMods(); };
+  $('#viewSort').onchange = (ev) => setSort(ev.target.value, 1);
+  $('#sortDirBtn').onclick = () => setSort(S.viewSort, -S.sortDir);
+  $('#modsTable thead').addEventListener('click', (ev) => {
+    const b = ev.target.closest('[data-sort]');
+    if (!b) return;
+    const col = b.dataset.sort;
+    // same column again: reverse; the # column always goes back to the load order
+    setSort(col, col === S.viewSort ? -S.sortDir : 1);
+  });
+  $('#copyListBtn').onclick = copyModList;
+  setupContextMenu();
   $('#modsBody').addEventListener('click', (ev) => {
     const t = ev.target.closest('[data-toggle]');
     if (t) {
@@ -1990,6 +2211,7 @@ function setShown(on) {
   toast(`${on ? 'Enabled' : 'Disabled'} ${rows.length} shown mod${rows.length === 1 ? '' : 's'}.`);
 }
 
+loadSortPref();
 wire();
 rescan().then(() => {
   const v = location.hash.replace('#', '');

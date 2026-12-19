@@ -576,3 +576,36 @@ tr:hover .handle { color: var(--gold); }
 .pick-row { display: flex; gap: 6px; align-items: end; }
 .pick-row label { flex: 1; }
 .num-input { width: 70px; background: var(--ink); color: var(--paper); border: 1px solid var(--line); padding: 4px 8px; font: inherit; }
+
+/* ---------- sortable column headers ---------- */
+.th-sort {
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 0;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.th-sort:hover { color: var(--gold-bright); }
+.th-sort:focus-visible { outline: 1px solid var(--gold); outline-offset: 3px; }
+.th-sort .arrow { font-size: 8px; color: var(--gold-bright); min-width: 8px; }
+.mods th.sorted { color: var(--gold); box-shadow: inset 0 -2px 0 var(--gold); }
+.c-size .th-sort { flex-direction: row-reverse; }
+#sortDirBtn { min-width: 30px; font-size: 10px; }
+
+/* ---------- summary sub-values ---------- */
+.stat .sub { display: block; font-size: 10.5px; font-weight: 600; margin-top: 2px; }
+
+/* ---------- context menu ---------- */
+.menu.ctx { position: fixed; top: 0; left: 0; min-width: 240px; z-index: 60; }
+.menu button:disabled { opacity: 0.4; cursor: default; background: none; color: var(--paper-dim); }
+.menu button:focus-visible { outline: none; background: var(--panel-light); color: var(--gold-bright); }
+
+/* ---------- radio list in dialogs ---------- */
+.radio-list { display: flex; flex-direction: column; gap: 8px; margin: 12px 0 4px; }
+.radio-list label { display: flex; align-items: center; gap: 9px; cursor: pointer; color: var(--paper-dim); }
+.radio-list input { accent-color: var(--gold); }

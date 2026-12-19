@@ -77,6 +77,8 @@
           <button class="chip" data-status="new">New</button>
           <button class="chip" data-status="recent">Updated &lt; 7 days</button>
           <button class="chip" data-status="sinceplay" title="Updated on the Workshop since you last played">Updated since last play</button>
+          <button class="chip" data-status="unused" title="Mods that are not enabled in any profile: candidates to unsubscribe and free disk space">Unused in all profiles</button>
+          <button class="chip" data-status="large" title="Packs of 500 MB or more">Large (≥ 500 MB)</button>
         </div>
 
         <p class="eyebrow">Workshop category</p>
@@ -115,30 +117,34 @@
               <select id="viewSort">
                 <option value="order">Load order (drag to reorder)</option>
                 <option value="name">Name</option>
+                <option value="enabled">On/off</option>
+                <option value="workshop">Workshop ID</option>
                 <option value="category">Category</option>
                 <option value="size">Size</option>
                 <option value="updated">Last updated</option>
                 <option value="status">Problems first</option>
               </select>
             </label>
+            <button class="btn ghost sm icon" id="sortDirBtn" title="Reverse the sort direction">↓</button>
+            <button class="btn ghost sm" id="copyListBtn" title="Copy the enabled mods with Workshop links, to share your mod list (e.g. for multiplayer)">Copy list</button>
             <button class="btn ghost sm" id="markGoodBtn" title="Remember this set as working; later updates get flagged">Mark as working</button>
           </div>
         </div>
-        <p class="hint"><span>Click a <b>number</b> to type a position</span><span><span class="kbd">Ctrl</span>+<span class="kbd">↑</span>/<span class="kbd">↓</span> move the selected mod</span><span><span class="kbd">↑</span>/<span class="kbd">↓</span> select</span><span><span class="kbd">Space</span> on/off</span><span><span class="kbd">Enter</span> type position</span><span><span class="kbd">Ctrl</span>+<span class="kbd">Z</span> undo</span></p>
+        <p class="hint"><span>Click a <b>number</b> to type a position</span><span><span class="kbd">Ctrl</span>+<span class="kbd">↑</span>/<span class="kbd">↓</span> move the selected mod</span><span><span class="kbd">↑</span>/<span class="kbd">↓</span> select</span><span><span class="kbd">Space</span> on/off</span><span><span class="kbd">Enter</span> type position</span><span><span class="kbd">Ctrl</span>+<span class="kbd">Z</span> undo</span><span>Click a <b>column header</b> to sort, again to reverse</span><span>Right-click a mod for more</span></p>
         <div class="table-wrap">
           <table class="mods" id="modsTable">
             <thead>
               <tr>
                 <th class="c-drag" aria-label="Drag"></th>
-                <th class="c-num">#</th>
-                <th class="c-on" aria-label="Enabled"></th>
+                <th class="c-num" data-col="order"><button class="th-sort" data-sort="order" title="Load order (drag to reorder)">#<span class="arrow"></span></button></th>
+                <th class="c-on" data-col="enabled"><button class="th-sort" data-sort="enabled" title="Sort by on/off" aria-label="Sort by enabled">On<span class="arrow"></span></button></th>
                 <th class="c-thumb" aria-label="Preview"></th>
-                <th class="c-name">Mod</th>
-                <th class="c-ws">Workshop ID</th>
-                <th class="c-cat">Category</th>
-                <th class="c-size">Size</th>
-                <th class="c-date">Updated</th>
-                <th class="c-stat">Status</th>
+                <th class="c-name" data-col="name"><button class="th-sort" data-sort="name" title="Sort by name">Mod<span class="arrow"></span></button></th>
+                <th class="c-ws" data-col="workshop"><button class="th-sort" data-sort="workshop" title="Sort by Workshop ID">Workshop ID<span class="arrow"></span></button></th>
+                <th class="c-cat" data-col="category"><button class="th-sort" data-sort="category" title="Sort by category">Category<span class="arrow"></span></button></th>
+                <th class="c-size" data-col="size"><button class="th-sort" data-sort="size" title="Sort by size">Size<span class="arrow"></span></button></th>
+                <th class="c-date" data-col="updated"><button class="th-sort" data-sort="updated" title="Sort by last update on the Workshop">Updated<span class="arrow"></span></button></th>
+                <th class="c-stat" data-col="status"><button class="th-sort" data-sort="status" title="Sort by status (problems first)">Status<span class="arrow"></span></button></th>
               </tr>
             </thead>
             <tbody id="modsBody"></tbody>
@@ -239,6 +245,7 @@
 
   <div class="scrim" id="scrim" hidden></div>
   <div class="dialog" id="dialog" role="dialog" aria-modal="true" hidden></div>
+  <div class="menu ctx" id="ctxMenu" role="menu" hidden></div>
   <div class="toasts" id="toasts" aria-live="polite"></div>
 
   <div class="loading" id="loading">
