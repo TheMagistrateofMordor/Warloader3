@@ -46,6 +46,7 @@ contextBridge.exposeInMainWorld('wl', {
   backupSavesNow: call('saves:backupNow'),
   restoreSave: call('saves:restore'),
   sessionProfile: call('saves:sessionProfile'),
+  saveAsProfile: call('saves:asProfile'),
   preflight: call('game:preflight'),
   preflightStatus: call('preflight:status'),
   preflightAnswer: call('preflight:answer'),

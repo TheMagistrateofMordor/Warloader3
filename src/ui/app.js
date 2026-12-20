@@ -1140,18 +1140,19 @@ async function renderHistory() {
   // save games
   if (!sv || !sv.dir) {
     $('#savesLede').textContent = 'The game\'s save folder was not found.';
-    $('#savesBody').innerHTML = '';
+    $('#savesBody').innerHTML = '<div class="row"><button class="btn ghost sm" id="svPick" title="Make a profile with the mods recorded in any save file, also one from another PC">Profile from a save file…</button></div>';
+    $('#svPick').onclick = () => profileFromSave(null);
     return;
   }
   $('#savesLede').innerHTML = `A campaign saved with mods that are later switched off often cannot be loaded again. ${S.state.settings.backupSaves ? `Warloader3 copies the <b>${S.state.settings.saveBackupCount}</b> newest saves whenever the game starts with a different mod set, and keeps the last <b>${S.state.settings.saveBackupSets}</b> backups.` : 'Automatic backups are <b>off</b> (Settings → Safety).'} Restoring never overwrites a save: a copy is added next to it.`;
   const newest = sv.saves.slice(0, 5);
   $('#savesBody').innerHTML = `
-    <div class="row" style="margin-bottom:12px"><button class="btn outline sm" id="svNow">Back up the newest saves now</button><button class="btn ghost sm" id="svOpen">Open save folder</button><button class="btn ghost sm" id="svOpenB">Open backups</button></div>
-    <div class="saveset"><p class="eyebrow">Newest saves</p><div class="files">${newest.map((f) => `<div><span>${esc(f.file)}${f.session ? `<br><span class="muted">played with ${f.session.bisect ? 'a crash-bisect test set' : f.session.preflight ? 'a pre-flight check' : `profile <b>${esc(f.session.profile || '?')}</b>`} · ${f.session.count} mods · started ${esc(fmtTime(f.session.start))}</span>` : ''}</span><span class="muted" style="text-align:right">${esc(fmtAgo(f.mtime))} · ${fmtBytes(f.size)}<br><button class="btn ghost sm" data-continue="${esc(f.file)}" title="Start the game straight into this save">Continue this save</button>${f.session ? `<button class="btn ghost sm" data-sesprof="${f.session.id}" title="Make a profile with exactly the mods of that session">Profile from these mods</button>` : ''}</span></div>`).join('') || '<span class="muted">none</span>'}</div>
-    <p class="muted" style="margin-top:8px;font-size:12px">Saves made in a game started from Warloader3 show the mod set they were played with.</p></div>
+    <div class="row" style="margin-bottom:12px"><button class="btn outline sm" id="svNow">Back up the newest saves now</button><button class="btn ghost sm" id="svPick" title="Make a profile with the mods recorded in any save file, also one from another PC">Profile from a save file…</button><button class="btn ghost sm" id="svOpen">Open save folder</button><button class="btn ghost sm" id="svOpenB">Open backups</button></div>
+    <div class="saveset"><p class="eyebrow">Newest saves</p><div class="files">${newest.map((f) => `<div><span>${esc(f.file)}${saveModsLine(f.fileMods)}${f.session ? `<br><span class="muted">played with ${f.session.bisect ? 'a crash-bisect test set' : f.session.preflight ? 'a pre-flight check' : `profile <b>${esc(f.session.profile || '?')}</b>`} · ${f.session.count} mods · started ${esc(fmtTime(f.session.start))}</span>` : ''}</span><span class="muted" style="text-align:right">${esc(fmtAgo(f.mtime))} · ${fmtBytes(f.size)}<br><button class="btn ghost sm" data-continue="${esc(f.file)}" title="Start the game straight into this save">Continue this save</button>${f.fileMods && f.fileMods.count ? `<button class="btn ghost sm" data-saveprof="${esc(f.file)}" title="Make a profile with exactly the mods this save records, in its load order">Profile from these mods</button>` : f.session ? `<button class="btn ghost sm" data-sesprof="${f.session.id}" title="Make a profile with exactly the mods of that session">Profile from these mods</button>` : ''}</span></div>`).join('') || '<span class="muted">none</span>'}</div>
+    <p class="muted" style="margin-top:8px;font-size:12px">Every save records the mods it was played with, also saves made without Warloader3. Saves made in a game started from Warloader3 also show the profile.</p></div>
     ${sv.backups.map((b) => `<div class="saveset">
       <p class="eyebrow">Backup · ${esc(fmtTime(b.time))} · ${esc(b.reason || '')}${b.profile ? ` · profile ${esc(b.profile)}` : ''} · ${fmtBytes(b.bytes)}</p>
-      <div class="files">${b.files.map((f) => `<div><span>${esc(f.file)}</span><button class="btn ghost sm" data-restore="${esc(b.id)}" data-file="${esc(f.file)}">Restore</button></div>`).join('')}</div>
+      <div class="files">${b.files.map((f) => `<div><span>${esc(f.file)}${saveModsLine(f.fileMods)}</span><span>${f.fileMods && f.fileMods.count ? `<button class="btn ghost sm" data-bsaveprof="${esc(b.id)}" data-file="${esc(f.file)}" title="Make a profile with exactly the mods this save records">Profile from these mods</button>` : ''}<button class="btn ghost sm" data-restore="${esc(b.id)}" data-file="${esc(f.file)}">Restore</button></span></div>`).join('')}</div>
     </div>`).join('')}`;
   $('#svNow').onclick = async () => {
     try {
@@ -1168,6 +1169,9 @@ async function renderHistory() {
       showView('mods');
     } catch (e) { fail(e); }
   }));
+  $$('[data-saveprof]').forEach((b) => (b.onclick = () => profileFromSave({ file: b.dataset.saveprof })));
+  $$('[data-bsaveprof]').forEach((b) => (b.onclick = () => profileFromSave({ backup: b.dataset.bsaveprof, file: b.dataset.file })));
+  $('#svPick').onclick = () => profileFromSave(null);
   $$('[data-continue]').forEach((b) => (b.onclick = () => continueCampaign(b.dataset.continue)));
   $('#svOpen').onclick = () => api(wl.openPath, sv.dir).catch(fail);
   $('#svOpenB').onclick = () => api(wl.openPath, sv.backupDir).catch(fail);
@@ -1253,6 +1257,44 @@ async function bisectGuard() {
   return go === 'go';
 }
 
+/** Enabled mods that are not installed, each with a button to its Workshop page. */
+function missingListHtml(list) {
+  return `<div class="missing-list">${list.map((m) => `<div><span>${esc(m.title || m.pack)}${m.title ? `<br><span class="muted mono">${esc(m.pack)}</span>` : ''}</span>${m.workshopId ? `<button class="btn ghost sm" data-ws="${esc(m.workshopId)}">Workshop ↗</button>` : '<span class="muted">no Workshop id</span>'}</div>`).join('')}</div>`;
+}
+
+/** One muted line under a save: how many mods it records and with which game version. */
+function saveModsLine(fm) {
+  if (!fm) return '';
+  if (fm.error) return `<br><span class="muted" title="${esc(fm.error)}">mod list unreadable</span>`;
+  return `<br><span class="muted">${fm.count ? `${fm.count} mod${fm.count === 1 ? '' : 's'} recorded in the save` : 'played without mods'}${fm.gameVersion ? ` · ${esc(fm.gameVersion)}` : ''}</span>`;
+}
+
+/**
+ * New active profile with the mods a save records itself, in its load order.
+ * `where`: { file } for a save in the game's folder, { backup, file } for a backed-up save, null to pick a file.
+ * Returns true when the profile is ready, 'missing' when it was made but mods are not installed, false otherwise.
+ */
+async function profileFromSave(where = null) {
+  if (!(await guardUnsaved())) return false;
+  try {
+    const r = await api(wl.saveAsProfile, where);
+    if (!r) return false;
+    applyState(r.state);
+    showView('mods');
+    if (!r.missing.length) {
+      toast(`Profile <b>${esc(r.name)}</b> has the mods this save was played with, in its load order.`);
+      return true;
+    }
+    await dialog({
+      title: 'Profile made, but <span class="serif">mods are missing</span>',
+      body: `<p>Profile <b>${esc(r.name)}</b> has the mods this save was played with. ${r.missing.length} of them ${r.missing.length > 1 ? 'are' : 'is'} not installed. They stay in the profile but are left out of used_mods.txt until you subscribe to them; the campaign probably will not load without them.</p>
+        ${missingListHtml(r.missing)}`,
+      buttons: [{ label: 'Close', kind: 'primary', value: null }],
+    });
+    return 'missing';
+  } catch (e) { fail(e); return false; }
+}
+
 /** Continue campaign: start straight into a save (the newest unless `file` is given). */
 async function continueCampaign(file = null) {
   try {
@@ -1262,12 +1304,14 @@ async function continueCampaign(file = null) {
     const fromTest = info.session && info.session.test;
     const risky = fromTest || (d && (d.added.length || d.removed.length));
     const parts = [`<p>Load <span class="mono">${esc(info.save.file)}</span><br><span class="muted">saved ${esc(fmtAgo(info.save.mtime))} · ${fmtBytes(info.save.size)}</span></p>`];
-    if (!info.session) parts.push('<p class="muted">This save was not made in a game started from Warloader3, so the mods it was played with are not known.</p>');
+    const rec = info.fromSave;
+    const playedWith = info.session && info.session.count ? `Profile <b>${esc(info.session.profile || '?')}</b> · ${info.session.count} mods` : rec ? `The save records ${rec.count} mods${rec.gameVersion ? ` (${esc(rec.gameVersion)})` : ''}` : '';
+    if (!info.session && !rec) parts.push('<p class="muted">The mods this save was played with could not be read from it.</p>');
     else if (fromTest) parts.push(`<div class="banner warn"><b>This save was made during a ${fromTest === 'bisect' ? 'crash-bisect test' : 'pre-flight check'}</b>, with a reduced set of ${info.session.count} mods. Loading it with your full profile can fail or damage the campaign. Continue an older save from <a href="#" data-goto="history">History &amp; saves</a> instead.</div>`);
-    else if (!risky) parts.push(`<p>Played with profile <b>${esc(info.session.profile || '?')}</b> · ${info.session.count} mods: the same mods as now${d.reordered ? ', in another load order' : ''}.</p>`);
+    else if (!risky) parts.push(`<p>${playedWith}: the same mods as now${d.reordered ? ', in another load order' : ''}.</p>`);
     else {
       const lines = [...d.removed.map((p) => `<div class="diffline rem">− ${esc(p)}</div>`), ...d.added.map((p) => `<div class="diffline add">+ ${esc(p)}</div>`)];
-      parts.push(`<div class="banner warn"><b>This save was played with other mods.</b> Profile <b>${esc(info.session.profile || '?')}</b> · ${info.session.count} mods. ${d.removed.length ? `${d.removed.length} of them are not enabled now; a campaign often cannot load without them.` : ''}${d.added.length ? ` ${d.added.length} mods are new.` : ''}</div><details><summary class="muted">Show the differences (${lines.length})</summary>${lines.join('')}</details>`);
+      parts.push(`<div class="banner warn"><b>This save was played with other mods.</b> ${playedWith}. ${d.removed.length ? `${d.removed.length} of them are not enabled now; a campaign often cannot load without them.` : ''}${d.added.length ? ` ${d.added.length} mods are new.` : ''}</div><details><summary class="muted">Show the differences (${lines.length})</summary>${lines.join('')}</details>`);
     }
     parts.push(preflightLine(await api(wl.preflightStatus, S.entries).catch(() => null)));
     const choice = await dialog({
@@ -1282,9 +1326,15 @@ async function continueCampaign(file = null) {
     if (!choice) return;
     if (!(await bisectGuard())) return;
     if (choice === 'switch') {
-      if (!(await guardUnsaved())) return;
-      applyState(await api(wl.sessionProfile, info.session.id));
-      toast(`Switched to profile <b>${esc(S.state.active.name)}</b> with the save's mods.`);
+      if (rec) {
+        // The save's own record is exact, also for saves made outside Warloader3. With mods missing the
+        // campaign would not load, so the launch stops after the dialog that lists them.
+        if ((await profileFromSave({ file: info.save.file })) !== true) return;
+      } else {
+        if (!(await guardUnsaved())) return;
+        applyState(await api(wl.sessionProfile, info.session.id));
+        toast(`Switched to profile <b>${esc(S.state.active.name)}</b> with the save's mods.`);
+      }
     }
     const name = S.state.active && S.state.active.name;
     await api(wl.saveProfile, name, S.entries, { autoSort: S.autoSort });
@@ -1400,7 +1450,7 @@ async function profileAction(act) {
       await dialog({
         title: 'Imported, but <span class="serif">mods are missing</span>',
         body: `<p>Imported ${names}. ${uniq.length} enabled mod${uniq.length > 1 ? 's are' : ' is'} not installed on this PC. They stay in the profile but are left out of used_mods.txt until you subscribe to them.</p>
-          <div class="missing-list">${uniq.map((m) => `<div><span>${esc(m.title || m.pack)}${m.title ? `<br><span class="muted mono">${esc(m.pack)}</span>` : ''}</span>${m.workshopId ? `<button class="btn ghost sm" data-ws="${esc(m.workshopId)}">Workshop ↗</button>` : '<span class="muted">no Workshop id</span>'}</div>`).join('')}</div>`,
+          ${missingListHtml(uniq)}`,
         buttons: [{ label: 'Close', kind: 'primary', value: null }],
       });
     }

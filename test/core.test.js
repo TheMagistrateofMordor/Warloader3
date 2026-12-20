@@ -657,3 +657,164 @@ test('hybrid NVIDIA laptops render on the NVIDIA GPU unless the launch options p
   fs.writeFileSync(path.join(proc, '200', 'cmdline'), 'bash\0');
   assert.strictEqual(gameRunning(proc), false);
 });
+
+// ----- mod list recorded in a save (ESF) -----
+
+/**
+ * Minimal ESF writer for tests. Nodes: ['rec', name, children, { long, version }] | ['block', name, [children...]]
+ * | ['ascii', s] | ['utf16', s] | ['u32', n] | ['u8', n] | ['bytes', Buffer] (u8 array) | ['asciiArr', [s...]].
+ * `wide` (ABCB) writes u32 string lengths, otherwise u16 (ABCA). `cloud` adds a Steam Cloud wrapper.
+ */
+function makeSave(root, { wide = true, cloud = false } = {}) {
+  const names = [];
+  const ascii = new Map();
+  const utf16 = new Map();
+  const nameIdx = (n) => (names.includes(n) ? names.indexOf(n) : names.push(n) - 1);
+  const key = (map, s) => (map.has(s) ? map.get(s) : (map.set(s, map.size), map.size - 1));
+  const varint = (n) => {
+    const out = [n & 0x7f];
+    for (n = Math.floor(n / 128); n > 0; n = Math.floor(n / 128)) out.unshift(0x80 | (n & 0x7f));
+    return Buffer.from(out);
+  };
+  const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
+  const u16 = (n) => { const b = Buffer.alloc(2); b.writeUInt16LE(n); return b; };
+  const recHead = (tag, name, version, long) => {
+    const i = nameIdx(name);
+    if (long || i > 0x1ff || version > 15) return Buffer.concat([Buffer.from([tag | 0x20]), u16(i), Buffer.from([version])]);
+    return Buffer.from([tag | (version << 1) | (i >> 8), i & 0xff]);
+  };
+  const enc = (n, isRoot = false) => {
+    const [kind, a, b, opts = {}] = n;
+    switch (kind) {
+      case 'rec': {
+        const body = Buffer.concat(b.map((c) => enc(c)));
+        const head = isRoot ? Buffer.concat([Buffer.from([0x80]), u16(nameIdx(a)), Buffer.from([opts.version || 0])]) : recHead(0x80, a, opts.version || 0, opts.long);
+        return Buffer.concat([head, varint(body.length), body]);
+      }
+      case 'block': {
+        const items = b.map((entry) => { const body = Buffer.concat(entry.map((c) => enc(c))); return Buffer.concat([varint(body.length), body]); });
+        const body = Buffer.concat(items);
+        return Buffer.concat([recHead(0xc0, a, 0, false), varint(body.length), varint(b.length), body]);
+      }
+      case 'ascii': return Buffer.concat([Buffer.from([0x0f]), u32(key(ascii, a))]);
+      case 'utf16': return Buffer.concat([Buffer.from([0x0e]), u32(key(utf16, a))]);
+      case 'u32': return a === 0 ? Buffer.from([0x14]) : a === 1 ? Buffer.from([0x15]) : Buffer.concat([Buffer.from([0x08]), u32(a)]);
+      case 'u8': return Buffer.from([0x23, a]); // the unknown u8 type the game uses in mod history entries
+      case 'bytes': return Buffer.concat([Buffer.from([0x46]), varint(a.length), a]);
+      case 'asciiArr': return Buffer.concat([Buffer.from([0x4f]), varint(a.length * 4), ...a.map((s) => u32(key(ascii, s)))]);
+      default: throw new Error(kind);
+    }
+  };
+  const tree = enc(root, true);
+  const len = (n) => (wide ? u32(n) : u16(n));
+  const tables = Buffer.concat([
+    u16(names.length), ...names.map((n) => Buffer.concat([u16(n.length), Buffer.from(n, 'latin1')])),
+    u32(utf16.size), ...[...utf16].map(([s, i]) => Buffer.concat([len(s.length), Buffer.from(s, 'utf16le'), u32(i)])),
+    u32(ascii.size), ...[...ascii].map(([s, i]) => Buffer.concat([len(s.length), Buffer.from(s, 'latin1'), u32(i)])),
+  ]);
+  const head = Buffer.concat([u32(wide ? 0xabcb : 0xabca), u32(0), u32(1797698771), u32(16 + tree.length)]);
+  const esf = Buffer.concat([head, tree, tables]);
+  if (!cloud) return esf;
+  const wrap = Buffer.alloc(259);
+  wrap.set([0x15, 0xef, 0x01]);
+  wrap.write('my campaign.save', 3, 'latin1');
+  return Buffer.concat([wrap, esf]);
+}
+
+const modEntry = (pack, source, flag = 1, last = 0) => [['ascii', pack], ['ascii', source], ['u32', flag], ['u8', last]];
+
+function sampleSave({ mapBytes = 64, history = true } = {}) {
+  const entries = [
+    modEntry('wh3_main_combi.pack', 'campaigns', 0),
+    modEntry('!!_base_mod.pack', '3278112051'),
+    modEntry('!!!!_base_mod_compat.pack', '3513364573'),
+    modEntry('@local_art.pack', 'data'),
+    modEntry('!!_base_mod.pack', '3278112051'), // recorded twice: listed once
+    modEntry('zz_last.pack', '2855238321'),
+    modEntry('wh3_main_combi.pack', 'campaigns', 1, 1),
+  ];
+  return ['rec', 'CAMPAIGN_SAVE_GAME', [
+    ['rec', 'BUILD', [['asciiArr', ['Total War: Warhammer 3 (9.0.4)', 'v9.0.4  Build 50791.4375593 (modded)']]]],
+    ['rec', 'SAVE_GAME_HEADER', [
+      ['ascii', 'wh_main_emp_empire'],
+      ['utf16', 'Autumn'],
+      ['rec', 'DATE', [['u32', 7], ['u32', 2]]],
+      ['utf16', 'Grand Principality of Reikland'],
+      ['ascii', 'wh3_main_combi'],
+      ['ascii', 'v9.0.6  Build 52024.4447449 (modded)'],
+      ['block', 'MAPS', [[['ascii', 'main_rome_map'], ['bytes', Buffer.alloc(mapBytes, 7)]]]],
+      ...(history ? [['block', 'mod_history_block_name', entries]] : []),
+    ], { version: 3, long: true }],
+    ['rec', 'COMPRESSED_DATA', [['bytes', Buffer.alloc(5000, 0xee)]]],
+  ], { version: 12 }];
+}
+
+test('save mod list: load order, Workshop ids, local packs; vanilla and doubles left out', () => {
+  const { readSaveMods } = require('../src/core/savemods');
+  const file = path.join(tmp, 'plain.save');
+  fs.writeFileSync(file, makeSave(sampleSave()));
+  const r = readSaveMods(file);
+  assert.strictEqual(r.fileName, null);
+  assert.deepStrictEqual(r.mods, [
+    { pack: '!!_base_mod.pack', workshopId: '3278112051', source: 'workshop' },
+    { pack: '!!!!_base_mod_compat.pack', workshopId: '3513364573', source: 'workshop' },
+    { pack: '@local_art.pack', workshopId: null, source: 'data' },
+    { pack: 'zz_last.pack', workshopId: '2855238321', source: 'workshop' },
+  ]);
+  assert.strictEqual(r.gameVersion, 'v9.0.6 Build 52024.4447449 (modded)');
+  assert.strictEqual(r.faction, 'wh_main_emp_empire');
+  assert.strictEqual(r.campaign, 'wh3_main_combi');
+  assert.strictEqual(r.title, 'Grand Principality of Reikland');
+});
+
+test('save mod list: Steam Cloud copies, ABCA saves and headers larger than the read window', () => {
+  const { readSaveMods } = require('../src/core/savemods');
+  const packs = (r) => r.mods.map((m) => m.pack);
+  const want = ['!!_base_mod.pack', '!!!!_base_mod_compat.pack', '@local_art.pack', 'zz_last.pack'];
+  const cloud = path.join(tmp, 'CLOCKWORKCLOUD-98e6b0a533ce9f22');
+  fs.writeFileSync(cloud, makeSave(sampleSave(), { cloud: true }));
+  assert.deepStrictEqual(packs(readSaveMods(cloud)), want);
+  assert.strictEqual(readSaveMods(cloud).fileName, 'my campaign.save');
+  const abca = path.join(tmp, 'abca.save');
+  fs.writeFileSync(abca, makeSave(sampleSave(), { wide: false }));
+  assert.deepStrictEqual(packs(readSaveMods(abca)), want);
+  // A minimap of 300 KB in the header: more than the first read, so the window has to grow.
+  const big = path.join(tmp, 'big.save');
+  fs.writeFileSync(big, makeSave(sampleSave({ mapBytes: 300000 })));
+  assert.deepStrictEqual(packs(readSaveMods(big)), want);
+});
+
+test('save mod list: the compressed campaign is skipped, not parsed', () => {
+  const { readSaveHeader, child } = require('../src/core/esf');
+  const file = path.join(tmp, 'skip.save');
+  fs.writeFileSync(file, makeSave(sampleSave()));
+  const { root, magic } = readSaveHeader(file);
+  assert.strictEqual(magic, 0xabcb);
+  assert.strictEqual(root.name, 'CAMPAIGN_SAVE_GAME');
+  const cd = root.children.find((c) => c.name === 'COMPRESSED_DATA');
+  assert.strictEqual(cd.kind, 'skipped');
+  assert.ok(child(root, 'SAVE_GAME_HEADER'));
+});
+
+test('save mod list: errors for files that are no save, saves without history, and the cache', () => {
+  const { readSaveMods, SaveModsCache } = require('../src/core/savemods');
+  const junk = path.join(tmp, 'junk.save');
+  fs.writeFileSync(junk, Buffer.from('not a save at all, just some text that is long enough'));
+  assert.throws(() => readSaveMods(junk), /no ESF header/);
+  const bare = path.join(tmp, 'nohistory.save');
+  fs.writeFileSync(bare, makeSave(sampleSave({ history: false })));
+  const r = readSaveMods(bare);
+  assert.strictEqual(r.hasHistory, false);
+  assert.deepStrictEqual(r.mods, []);
+
+  const cache = new SaveModsCache();
+  assert.match(cache.get(junk).error, /no ESF header/);
+  assert.match(cache.get(path.join(tmp, 'gone.save')).error, /ENOENT/);
+  const file = path.join(tmp, 'cached.save');
+  fs.writeFileSync(file, makeSave(sampleSave()));
+  const a = cache.get(file);
+  assert.strictEqual(cache.get(file), a, 'unchanged file comes from the cache');
+  fs.writeFileSync(file, makeSave(sampleSave({ mapBytes: 10 })));
+  fs.utimesSync(file, new Date(), new Date(Date.now() + 5000));
+  assert.notStrictEqual(cache.get(file), a, 'a changed file is read again');
+});

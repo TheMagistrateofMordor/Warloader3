@@ -19,6 +19,7 @@ const history = require('../core/history');
 const preflightCheck = require('../core/preflight');
 const updates = require('../core/updates');
 const profileio = require('../core/profileio');
+const { SaveModsCache } = require('../core/savemods');
 
 app.setName('Warloader3');
 const CONFIG_DIR = process.env.WARLOADER_CONFIG_DIR || path.join(app.getPath('appData'), 'warloader3');
@@ -41,6 +42,7 @@ process.on('unhandledRejection', (err) => log('unhandled rejection', err));
 
 const store = new Store(CONFIG_DIR);
 const SAVE_BACKUP_DIR = path.join(CONFIG_DIR, 'save-backups');
+const saveMods = new SaveModsCache(); // the mod list each save records in its own header
 const workshop = new WorkshopCache(path.join(CACHE_DIR, 'workshop.json'));
 let scanResult = null;
 let win = null;
@@ -188,6 +190,34 @@ function workshopDirMap(used) {
   const ids = new Set(used.workingDirs.map((d) => (/(\d+)\/?$/.exec(d) || [])[1]).filter(Boolean));
   for (const m of scanResult.mods) if (m.pack && m.workshopId && ids.has(m.workshopId)) out[m.key] = m.workshopId;
   return out;
+}
+
+/** What the UI shows about the mod list a save file records: count and game version, or the error. */
+function saveModsSummary(file) {
+  const r = saveMods.get(file);
+  if (r.error) return { error: r.error };
+  return { count: r.mods.length, gameVersion: r.gameVersion, title: r.title };
+}
+
+/**
+ * New active profile with exactly the mods a save file records, in its load order (auto-sort off, so
+ * the order stays as the game loaded it). Returns { name, missing } with the enabled mods not installed.
+ */
+function profileFromSaveFile(file) {
+  const r = saveMods.get(file);
+  if (r.error) throw new Error(`Cannot read the mod list of this save: ${r.error}`);
+  if (!r.mods.length) throw new Error(r.hasHistory ? 'This save was played without mods.' : 'This save does not record its mods.');
+  const ids = {};
+  for (const m of r.mods) if (m.workshopId) ids[m.pack.toLowerCase()] = m.workshopId;
+  const entries = fromUsedMods({ mods: r.mods.map((m) => m.pack), workingDirs: [] }, scanResult.mods, ids);
+  const missing = profileio.missingMods(entries, scanResult.mods);
+  // A Steam Cloud copy (CLOCKWORKCLOUD-…) carries the save's real file name inside.
+  const label = (r.fileName || path.basename(file)).replace(/\.save$/i, '');
+  const name = profileio.uniqueName(`Save ${label}`, (n) => !!store.state.profiles[n]);
+  store.upsertProfile(name, entries, { autoSort: false, source: `save ${path.basename(file)}` });
+  store.setActive(name);
+  log('profile from save', path.basename(file), `${r.mods.length} mods`, `${missing.length} missing`);
+  return { name, missing };
 }
 
 function profileView(name) {
@@ -671,10 +701,16 @@ function registerIpc() {
     if (!save) return null;
     const ses = saves.sessionFor(save.mtime, (store.state.sessions || []).filter((x) => !x.dryRun));
     const mine = packsOf(usedModsFor(entries).content);
-    const out = { save: { file: save.file, mtime: save.mtime, size: save.size }, session: null, diff: null };
+    const out = { save: { file: save.file, mtime: save.mtime, size: save.size }, session: null, diff: null, fromSave: null };
     if (ses) {
       out.session = { id: ses.id, start: ses.start, profile: ses.profile, count: ses.packs.length, test: ses.bisect ? 'bisect' : ses.preflight ? 'preflight' : null };
       out.diff = history.diffLists(ses.packs, mine);
+    }
+    // The save's own record of its mods: the whole truth for saves made outside Warloader3 too.
+    const r = saveMods.get(save.path);
+    if (!r.error && r.mods.length) {
+      out.fromSave = { count: r.mods.length, gameVersion: r.gameVersion };
+      if (!ses || ses.packs.length === 0) out.diff = history.diffLists(r.mods.map((m) => m.pack), mine);
     }
     return out;
   });
@@ -814,9 +850,11 @@ function registerIpc() {
     const sessions = (store.state.sessions || []).filter((x) => !x.dryRun);
     const withSession = (f) => {
       const ses = saves.sessionFor(f.mtime, sessions);
-      return ses ? { ...f, session: { id: ses.id, start: ses.start, profile: ses.profile, bisect: ses.bisect, count: ses.packs.length } } : f;
+      const out = { ...f, fileMods: saveModsSummary(f.path) };
+      return ses ? { ...out, session: { id: ses.id, start: ses.start, profile: ses.profile, bisect: ses.bisect, count: ses.packs.length } } : out;
     };
-    return { dir: saves.savesDir(dir), saves: saves.listSaves(dir).slice(0, 12).map(withSession), backups: saves.listBackups(SAVE_BACKUP_DIR), backupDir: SAVE_BACKUP_DIR };
+    const backups = saves.listBackups(SAVE_BACKUP_DIR).map((b) => ({ ...b, files: b.files.map((f) => ({ ...f, fileMods: saveModsSummary(path.join(b.dir, f.file)) })) }));
+    return { dir: saves.savesDir(dir), saves: saves.listSaves(dir).slice(0, 12).map(withSession), backups, backupDir: SAVE_BACKUP_DIR };
   });
   h('saves:backupNow', () => {
     const r = saves.backupSaves(scanResult.install.appDataDir, SAVE_BACKUP_DIR, { count: store.settings.saveBackupCount, keepSets: store.settings.saveBackupSets, reason: 'by hand', profile: store.state.activeProfile });
@@ -835,6 +873,31 @@ function registerIpc() {
     store.upsertProfile(name, entries, { source: `session ${ses.id}` });
     store.setActive(name);
     return stateView();
+  });
+
+  // Profile from the mod list a save records itself: a save in the game's folder, a backed-up save, or
+  // (with no arguments) any save file picked in a dialog, e.g. one copied from another PC.
+  h('saves:asProfile', async (where = null) => {
+    let file;
+    if (where && where.backup) {
+      if (!/^[\w.-]+$/.test(where.backup) || path.basename(where.file) !== where.file) throw new Error('Invalid backup');
+      file = path.join(SAVE_BACKUP_DIR, where.backup, where.file);
+    } else if (where && where.file) {
+      const save = saves.listSaves(scanResult.install.appDataDir).find((f) => f.file === where.file);
+      if (!save) throw new Error(`Save not found: ${where.file}`);
+      file = save.path;
+    } else {
+      const r = await openDialog({
+        title: 'Profile from a save file',
+        defaultPath: saves.savesDir(scanResult.install.appDataDir) || undefined,
+        properties: ['openFile'],
+        filters: [{ name: 'Warhammer III saves', extensions: ['save'] }, { name: 'All files', extensions: ['*'] }],
+      });
+      if (r.canceled || !r.filePaths.length) return null;
+      file = r.filePaths[0];
+    }
+    const res = profileFromSaveFile(file);
+    return { state: stateView(), ...res };
   });
 
   // ----- used_mods.txt history -----
