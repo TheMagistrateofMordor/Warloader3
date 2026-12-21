@@ -126,7 +126,8 @@ select {
   font-weight: 650;
 }
 select option { background: var(--panel); }
-.top-status { display: flex; gap: 22px; justify-self: center; min-width: 0; }
+.top-status { display: flex; gap: 22px; justify-self: center; min-width: 0; overflow: hidden; }
+#profileSelect { max-width: 320px; text-overflow: ellipsis; }
 .top-status .stat b { white-space: nowrap; }
 .stat { display: flex; flex-direction: column; gap: 4px; }
 .stat b { font: 700 13px/1 var(--font-body); letter-spacing: 0.3px; }
@@ -570,7 +571,8 @@ tr:hover .handle { color: var(--gold); }
 .pf.passed { color: var(--ok); }
 .pf.failed { color: var(--err); }
 .missing-list { max-height: 260px; overflow: auto; margin: 8px 0; }
-.missing-list div { display: flex; justify-content: space-between; gap: 10px; align-items: center; padding: 4px 0; border-bottom: 1px solid var(--line-soft); font-size: 12.5px; }
+.missing-list > div { display: flex; justify-content: space-between; gap: 10px; align-items: center; padding: 4px 0; border-bottom: 1px solid var(--line-soft); font-size: 12.5px; }
+.row-btns { display: inline-flex; gap: 6px; flex: none; }
 .setup-banner { border: 1px solid var(--warn); background: #e6b45a12; padding: 16px 20px; margin-bottom: 18px; }
 .setup-banner h3 { margin-bottom: 6px; }
 .pick-row { display: flex; gap: 6px; align-items: end; }

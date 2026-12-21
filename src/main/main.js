@@ -5,11 +5,11 @@ const path = require('path');
 const crypto = require('crypto');
 const { Worker } = require('worker_threads');
 
-const { Store, reconcile, fromUsedMods, normalizeEntries, usageByPack } = require('../core/profiles');
+const { Store, reconcile, fromUsedMods, normalizeEntries, usageByPack, pendingWanted } = require('../core/profiles');
 const { analyze } = require('../core/analysis');
 const { sortAlphabetical, sortSmart, effectiveOrder } = require('../core/sort');
 const { buildUsedMods, readUsedMods, writeUsedMods } = require('../core/usedmods');
-const { WorkshopCache, CATEGORIES } = require('../core/workshop');
+const { WorkshopCache, CATEGORIES, fetchCollection, parseWorkshopRef, APP_ID } = require('../core/workshop');
 const steam = require('../core/steam');
 const launcher = require('../core/launcher');
 const bisect = require('../core/bisect');
@@ -220,11 +220,16 @@ function profileFromSaveFile(file) {
   return { name, missing };
 }
 
+/** A stored profile's entries as they apply now: newly installed mods added, wanted Workshop items enabled. */
+function profileEntries(p) {
+  return scanResult ? reconcile(p.entries, scanResult.mods, p.wanted) : p.entries;
+}
+
 function profileView(name) {
   const p = store.state.profiles[name];
   if (!p) return null;
-  const entries = scanResult ? reconcile(p.entries, scanResult.mods) : p.entries;
-  return { name, entries, knownGood: p.knownGood || null, autoSort: p.autoSort !== false, updatedAt: p.updatedAt, createdAt: p.createdAt };
+  const wanted = scanResult ? pendingWanted(p.wanted, scanResult.mods) : p.wanted || [];
+  return { name, entries: profileEntries(p), wanted, collection: p.collection || null, knownGood: p.knownGood || null, autoSort: p.autoSort !== false, updatedAt: p.updatedAt, createdAt: p.createdAt };
 }
 
 function stateView() {
@@ -260,7 +265,7 @@ function stateView() {
 
 function doAnalyze(entries, profileName) {
   const p = profileName && store.state.profiles[profileName];
-  const a = analyze(scanResult, normalizeEntries(entries), { knownGood: p && p.knownGood, workshop: workshop.items });
+  const a = analyze(scanResult, normalizeEntries(entries), { knownGood: p && p.knownGood, workshop: workshop.items, wanted: (p && p.wanted) || [], collectionId: p && p.collection ? p.collection.id : null });
   const eff = effectiveOrder(normalizeEntries(entries), scanResult.mods).map((e) => e.pack);
   return { ...a, effectiveOrder: eff };
 }
@@ -577,7 +582,8 @@ function registerIpc() {
     if (mode === 'copy') list = entries || [];
     else if (mode === 'usedmods') list = fromUsedMods(scanResult.usedMods, scanResult.mods, workshopDirMap(scanResult.usedMods));
     else list = reconcile([], scanResult.mods);
-    store.upsertProfile(name, list);
+    const from = mode === 'copy' && store.state.profiles[store.state.activeProfile];
+    store.upsertProfile(name, list, from && from.wanted ? { wanted: from.wanted } : {});
     store.setActive(name);
     return stateView();
   });
@@ -644,13 +650,38 @@ function registerIpc() {
     for (const p of parsed) {
       const name = profileio.uniqueName(p.name, (n) => !!store.state.profiles[n]);
       const entries = p.used ? fromUsedMods(p.used, scanResult.mods, workshopDirMap(p.used)) : p.entries;
-      const missing = profileio.missingMods(entries, scanResult.mods);
-      store.upsertProfile(name, reconcile(entries, scanResult.mods), { autoSort: p.autoSort, source: `import ${path.basename(file)}` });
+      const missing = profileio.missingMods(entries, scanResult.mods).concat(profileio.missingWanted(p.wanted, scanResult.mods));
+      store.upsertProfile(name, reconcile(entries, scanResult.mods, p.wanted), { autoSort: p.autoSort, wanted: p.wanted || [], source: `import ${path.basename(file)}` });
       imported.push({ name, missing });
     }
     store.setActive(imported[0].name);
     log('imported', imported.map((x) => x.name).join(', '), 'from', file);
     return { state: stateView(), imported };
+  });
+  h('profile:importCollection', async (input, opts = {}) => {
+    const id = parseWorkshopRef(input);
+    if (!id) throw new Error('Paste a Workshop collection link or its id (the number after ?id=)');
+    const c = await fetchCollection(id);
+    workshop.merge(c.details);
+    const built = profileio.fromCollection(c, scanResult.mods, APP_ID);
+    const base = String(opts.name || c.title || `Collection ${id}`).trim() || `Collection ${id}`;
+    const name = profileio.uniqueName(base, (n) => !!store.state.profiles[n]);
+    // Stored in auto-sort order, so the new profile opens without unsaved changes.
+    store.upsertProfile(name, sortSmart(reconcile(built.entries, scanResult.mods), scanResult.mods), { autoSort: true, wanted: built.wanted, collection: { id, title: c.title || null }, source: `workshop collection ${id}` });
+    store.setActive(name);
+    log('imported collection', id, `as ${name}:`, `${built.entries.length} installed packs,`, `${built.wanted.length} not subscribed,`, `${built.unavailable.length} unavailable`);
+    return {
+      state: stateView(),
+      name,
+      collection: { id, title: c.title || null, items: c.items.length, nested: c.collections.length },
+      installed: built.entries.length,
+      missing: built.wanted,
+      unavailable: built.unavailable,
+    };
+  });
+  h('profile:forgetWanted', (name, workshopId) => {
+    store.forgetWanted(name, workshopId);
+    return profileView(name);
   });
   h('usedmods:preview', (entries) => previewUsedMods(entries));
   h('usedmods:write', (name, entries) => {
@@ -750,7 +781,7 @@ function registerIpc() {
     if (!b || !b.step) throw new Error('No crash bisect step to test');
     const p = store.state.profiles[b.profile];
     if (!p) throw new Error(`Profile ${b.profile} no longer exists`);
-    return bisect.testEntries(b, reconcile(p.entries, scanResult.mods));
+    return bisect.testEntries(b, profileEntries(p));
   };
   h('bisect:launch', async () => {
     const r = await startGame(bisectEntries(), { bisect: true });
@@ -809,7 +840,7 @@ function registerIpc() {
     let written = null;
     if (b && opts.restore) {
       const p = store.state.profiles[b.profile];
-      if (p) written = doWrite(reconcile(p.entries, scanResult.mods));
+      if (p) written = doWrite(profileEntries(p));
     }
     store.setBisect(null);
     return { written };
@@ -942,6 +973,16 @@ function registerIpc() {
   h('shell:workshop', (id) => {
     if (!/^\d+$/.test(String(id))) throw new Error('Invalid workshop id');
     return shell.openExternal(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`);
+  });
+  h('shell:workshopSearch', (text) => {
+    const q = String(text || '').trim().slice(0, 120);
+    if (!q) throw new Error('Nothing to search for');
+    return shell.openExternal(`https://steamcommunity.com/workshop/browse/?appid=${APP_ID}&searchtext=${encodeURIComponent(q)}`);
+  });
+  // Opens the item in the Steam client, where the user is signed in and Subscribe works in one click.
+  h('shell:steamPage', (id) => {
+    if (!/^\d+$/.test(String(id))) throw new Error('Invalid workshop id');
+    return shell.openExternal(`steam://url/CommunityFilePage/${id}`);
   });
   h('clipboard:write', (text) => clipboard.writeText(String(text)));
 }

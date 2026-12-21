@@ -6,7 +6,13 @@
 
 const { effectiveOrder, patchBases, norm } = require('./sort');
 
+const WANTED_ONE_BY_ONE = 5; // more not-subscribed Workshop items than this are reported as one issue
 const IGNORED_FILE = /\.rpfm_reserved$|^settings\.rpfm|^notes\.rpfm/i;
+
+/** Workshop search text for a pack name: without extension and separators, which Workshop titles rarely have. */
+function searchText(pack) {
+  return String(pack).replace(/\.pack$/i, '').replace(/^[!@#~_\s]+/, '').replace(/[_\s]+/g, ' ').trim();
+}
 
 function fileKind(f) {
   if (f.startsWith('db/')) return 'db';
@@ -32,7 +38,7 @@ function indexMods(scan) {
 /**
  * Build the issues list for an ordered profile.
  * order: [{ pack, enabled, workshopId? }] top = highest priority.
- * opts: { knownGood: { time, mods: { key: { timeUpdated, packSize } } }, workshop: { id: details } }
+ * opts: { knownGood: { time, mods: { key: { timeUpdated, packSize } } }, workshop: { id: details }, wanted: [{ workshopId, title }], collectionId }
  */
 function analyze(scan, order, opts = {}) {
   const issues = [];
@@ -73,7 +79,7 @@ function analyze(scan, order, opts = {}) {
       else if (goneDirs.length) where = `It is not in data/ or any workshop folder. used_mods.txt also points at workshop folder${goneDirs.length > 1 ? 's' : ''} ${goneDirs.join(', ')}, which no longer exist${goneDirs.length > 1 ? '' : 's'}: probably unsubscribed.`;
       add('error', 'MISSING_PACK', label, `${label} is enabled but the file is missing`,
         `${where} A listed pack that is missing makes the game crash a few seconds after start. Warloader3 leaves it out of used_mods.txt.`,
-        { fix: { action: 'disable', pack: e.pack } });
+        { fix: { action: 'disable', pack: e.pack }, link: wid ? { kind: 'workshop', id: wid } : { kind: 'search', text: searchText(e.pack) } });
       continue;
     }
     if (m.error) add('error', 'PACK_UNREADABLE', label, `${label} could not be read`, m.error, { fix: { action: 'disable', pack: e.pack } });
@@ -89,7 +95,7 @@ function analyze(scan, order, opts = {}) {
         label,
         `${label} requires ${dep}`,
         installed ? `${dep} is installed but not enabled.` : `${dep} is not installed. Subscribe to it on the Workshop or disable ${label}.`,
-        { fix: installed ? { action: 'enable', pack: installed[0].pack } : { action: 'disable', pack: e.pack }, dependency: dep },
+        { fix: installed ? { action: 'enable', pack: installed[0].pack } : { action: 'disable', pack: e.pack }, dependency: dep, ...(installed ? {} : { link: { kind: 'search', text: searchText(dep) } }) },
       );
     }
 
@@ -156,6 +162,23 @@ function analyze(scan, order, opts = {}) {
     if (dupes.length > 1) {
       add('warn', 'DUPLICATE_PACK', label, `${label} exists ${dupes.length} times`,
         `Found in ${dupes.map((d) => (d.workshopId ? `workshop ${d.workshopId}` : 'data/')).join(', ')}. Which copy loads depends on folder order.`);
+    }
+  }
+
+  // Workshop items the profile wants (from a collection) that Steam has not downloaded.
+  // One issue per item for a few; a single one with the list for a whole collection.
+  const installedIds = new Set(scan.mods.filter((m) => m.pack && m.workshopId).map((m) => String(m.workshopId)));
+  const pending = (opts.wanted || []).filter((w) => !installedIds.has(String(w.workshopId)));
+  const after = 'Once Steam has downloaded it, Warloader3 enables it in this profile (it rescans when you come back to the window).';
+  if (pending.length > WANTED_ONE_BY_ONE) {
+    add('warn', 'NOT_SUBSCRIBED', 'Workshop', `${pending.length} Workshop items of this profile are not installed`,
+      `Subscribe to them on the Workshop${opts.collectionId ? ': the collection\'s page in Steam has Subscribe to all' : ''}. Once Steam has downloaded a mod, Warloader3 enables it in this profile (it rescans when you come back to the window).`,
+      { wantedList: pending.length, ...(opts.collectionId ? { link: { kind: 'workshop', id: String(opts.collectionId) } } : {}) });
+  } else {
+    for (const w of pending) {
+      const name = w.title || `Workshop item ${w.workshopId}`;
+      add('warn', 'NOT_SUBSCRIBED', name, `${name} is part of this profile but not installed`, `Subscribe to it on the Workshop. ${after}`,
+        { link: { kind: 'workshop', id: String(w.workshopId) }, wanted: String(w.workshopId) });
     }
   }
 
@@ -243,4 +266,4 @@ function computeConflicts(scan, enabled, resolve) {
   return [...pairs.values()].sort((a, b) => b.count - a.count);
 }
 
-module.exports = { analyze, computeConflicts, norm, fileKind };
+module.exports = { analyze, computeConflicts, norm, fileKind, searchText };

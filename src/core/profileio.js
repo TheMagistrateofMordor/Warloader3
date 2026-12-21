@@ -4,7 +4,7 @@
 // can say which Workshop items to subscribe to.
 
 const path = require('path');
-const { normalizeEntries } = require('./profiles');
+const { normalizeEntries, normalizeWanted, pendingWanted, compareNames } = require('./profiles');
 const { parseUsedMods } = require('./usedmods');
 
 const FORMAT_ONE = 'warloader3-profile';
@@ -31,6 +31,7 @@ function exportOne(name, profile, mods, now = new Date()) {
     exportedAt: now.toISOString(),
     autoSort: profile.autoSort !== false,
     entries: exportEntries(profile.entries, mods),
+    ...(normalizeWanted(profile.wanted).length ? { wanted: normalizeWanted(profile.wanted) } : {}),
   };
 }
 
@@ -64,7 +65,7 @@ function parseImport(file, text) {
     }
     const one = (p, fallback) => {
       if (!p || !Array.isArray(p.entries)) throw new Error('A profile in the file has no mod list');
-      return { name: String(p.name || fallback).trim() || fallback, entries: p.entries.filter((e) => e && typeof e.pack === 'string'), autoSort: p.autoSort !== false };
+      return { name: String(p.name || fallback).trim() || fallback, entries: p.entries.filter((e) => e && typeof e.pack === 'string'), autoSort: p.autoSort !== false, wanted: normalizeWanted(p.wanted) };
     };
     if (d && d.format === FORMAT_ONE) return [one(d, path.basename(file, '.json'))];
     if (d && d.format === FORMAT_ALL && Array.isArray(d.profiles)) {
@@ -89,10 +90,48 @@ function missingMods(entries, mods) {
     });
 }
 
+/**
+ * Profile from a Workshop collection (see workshop.fetchCollection): the installed items enabled in
+ * the collection's order, the items that are not installed as wanted (enabled as soon as Steam has
+ * downloaded them). Items of other games and removed or private items are left out and reported.
+ * Returns { entries, wanted, unavailable: [{ workshopId, title, reason }] }.
+ */
+function fromCollection(collection, mods, appId) {
+  const byId = new Map();
+  for (const m of mods || []) {
+    if (!m.pack || !m.workshopId) continue;
+    const list = byId.get(String(m.workshopId)) || [];
+    list.push(m);
+    byId.set(String(m.workshopId), list);
+  }
+  const entries = [];
+  const wanted = [];
+  const unavailable = [];
+  for (const id of collection.items) {
+    const d = collection.details[id] || {};
+    const installed = byId.get(id);
+    if (installed) {
+      for (const m of installed.slice().sort((a, b) => compareNames(a.pack, b.pack))) entries.push({ pack: m.pack, enabled: true, workshopId: id });
+    } else if (d.result !== 1) {
+      unavailable.push({ workshopId: id, title: d.title || null, reason: 'removed or private' });
+    } else if (appId && d.appId && d.appId !== appId) {
+      unavailable.push({ workshopId: id, title: d.title || null, reason: 'for another game' });
+    } else {
+      wanted.push({ workshopId: id, title: d.title || null });
+    }
+  }
+  return { entries, wanted, unavailable };
+}
+
+/** Wanted Workshop items of a profile that are still not installed, in the shape missingMods uses. */
+function missingWanted(wanted, mods) {
+  return pendingWanted(wanted, mods).map((w) => ({ pack: null, workshopId: w.workshopId, title: w.title }));
+}
+
 function uniqueName(name, taken) {
   let n = name;
   for (let i = 2; taken(n); i++) n = `${name} (${i})`;
   return n;
 }
 
-module.exports = { exportOne, exportAll, parseImport, missingMods, uniqueName, FORMAT_ONE, FORMAT_ALL };
+module.exports = { exportOne, exportAll, parseImport, missingMods, missingWanted, fromCollection, uniqueName, FORMAT_ONE, FORMAT_ALL };

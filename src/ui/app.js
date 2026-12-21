@@ -495,13 +495,15 @@ function renderMods() {
 
   const enabled = S.entries.filter((e) => e.enabled).length;
   const missing = S.entries.filter((e) => e.enabled && !modFor(e)).length;
+  const wanted = (S.state.active && S.state.active.wanted) || [];
   const sizeOf = (list) => list.reduce((t, e) => t + ((modFor(e) || {}).packSize || 0), 0);
   const enabledSize = sizeOf(S.entries.filter((e) => e.enabled));
   const shownSize = rows.reduce((t, r) => t + ((r.m && r.m.packSize) || 0), 0);
   $('#modsSummary').innerHTML = `
     <div class="stat"><span class="eyebrow">Shown</span><b>${rows.length}</b><span class="muted sub">${fmtSize(shownSize)}</span></div>
     <div class="stat"><span class="eyebrow">Enabled</span><b>${enabled}</b><span class="muted sub" title="Total size of the enabled packs">${fmtSize(enabledSize)}</span></div>
-    <div class="stat"><span class="eyebrow">Missing</span><b style="color:${missing ? 'var(--err)' : 'inherit'}">${missing}</b></div>`;
+    <div class="stat"><span class="eyebrow">Missing</span><b style="color:${missing ? 'var(--err)' : 'inherit'}">${missing}</b></div>
+    ${wanted.length ? `<div class="stat" title="Workshop items of this profile that Steam has not downloaded"><span class="eyebrow">Not subscribed</span><b style="color:var(--warn)"><a href="#" data-goto="issues">${wanted.length}</a></b></div>` : ''}`;
   $('#navModsCount').textContent = `${enabled}`;
 }
 
@@ -849,7 +851,7 @@ const CODE_LABEL = {
   OUTDATED_TABLES: 'Outdated for this game version', REPLACES_VANILLA_TABLE: 'Replaces vanilla tables', NATIVE_CODE: 'Native code',
   FOREIGN_DLL: 'Foreign DLLs', LOCAL_MODIFIED: 'Changed locally', UPDATE_PENDING: 'Update pending', WORKSHOP_UNAVAILABLE: 'Removed from Workshop',
   UPDATED_SINCE_GOOD: 'Recently updated', MOVIE_PACK: 'Always loaded', DUPLICATE_PACK: 'Duplicate pack', PATCH_WITHOUT_BASE: 'Patch without base mod',
-  CONFLICT: 'Script / DB conflict',
+  CONFLICT: 'Script / DB conflict', NOT_SUBSCRIBED: 'Not subscribed',
 };
 
 function renderIssues() {
@@ -885,12 +887,72 @@ function renderIssues() {
             <div><div class="t">${esc(i.title)}</div>${i.detail ? `<div class="d">${esc(i.detail)}</div>` : ''}</div>
             <div class="fix">
               ${i.fix ? `<button class="btn outline sm" data-fix="${idx}">${i.fix.action === 'enable' ? `Enable ${esc(i.fix.pack)}` : 'Disable mod'}</button>` : ''}
+              ${i.link ? linkButtons(i.link) : ''}
+              ${i.wanted ? `<button class="btn ghost sm" data-forget="${esc(i.wanted)}" title="Stop waiting for this item; it is no longer part of the profile">Remove</button>` : ''}
+              ${i.wantedList ? '<button class="btn ghost sm" data-wantedlist="1">Show list</button>' : ''}
               ${S.entries.some((e) => keyOf(e.pack) === keyOf(i.mod)) ? `<button class="btn ghost sm" data-show="${esc(i.mod)}">Show</button>` : ''}
             </div>
           </div>`;
         }).join('')}
       </div>`)
     .join('');
+}
+
+/** Buttons for a Workshop item (Steam client, where Subscribe is one click, and the browser) or a Workshop search. */
+function linkButtons(link) {
+  if (link.kind === 'workshop') {
+    return `<button class="btn outline sm" data-steam="${esc(link.id)}" title="Open in the Steam client to subscribe">Steam ↗</button><button class="btn ghost sm" data-ws="${esc(link.id)}" title="Open in the browser">Workshop ↗</button>`;
+  }
+  if (link.kind === 'search') return `<button class="btn ghost sm" data-wssearch="${esc(link.text)}" title="Search the Workshop for this pack">Search Workshop ↗</button>`;
+  return '';
+}
+
+/** Mods of an imported profile that are not on this PC: [{ pack?, workshopId?, title? }]. */
+function missingListHtml(items) {
+  return `<div class="missing-list">${items.map((m) => `<div><span>${esc(m.title || m.pack || `Workshop item ${m.workshopId}`)}${m.title && m.pack ? `<br><span class="muted mono">${esc(m.pack)}</span>` : ''}</span><span class="row-btns">${m.workshopId ? linkButtons({ kind: 'workshop', id: m.workshopId }) : '<span class="muted">no Workshop id</span>'}</span></div>`).join('')}</div>`;
+}
+
+async function forgetWanted(id) {
+  const name = S.state.active && S.state.active.name;
+  if (!name) return;
+  const w = (S.state.active.wanted || []).find((x) => x.workshopId === id);
+  S.state.active = { ...S.state.active, wanted: (await api(wl.forgetWanted, name, id)).wanted };
+  toast(`<b>${esc((w && w.title) || `Workshop item ${id}`)}</b> is no longer part of this profile.`);
+  renderMods();
+  refreshAnalysis();
+}
+
+async function showWanted() {
+  const p = S.state.active;
+  const wanted = (p && p.wanted) || [];
+  const c = p && p.collection;
+  const r = await dialog({
+    title: 'Not <span class="serif">subscribed</span>',
+    body: `<p>${wanted.length} Workshop item${wanted.length === 1 ? '' : 's'} of <b>${esc(p.name)}</b> ${wanted.length === 1 ? 'is' : 'are'} not installed${c ? ` (from the collection <b>${esc(c.title || c.id)}</b>)` : ''}. When Steam has downloaded one, Warloader3 enables it when you come back to the window.</p>${missingListHtml(wanted)}`,
+    buttons: c
+      ? [{ label: 'Close', value: null }, { label: 'Open the collection in Steam ↗', kind: 'primary', value: 'steam' }]
+      : [{ label: 'Close', kind: 'primary', value: null }],
+  });
+  if (r === 'steam') await api(wl.openSteamPage, c.id);
+}
+
+/** Subscribed in Steam meanwhile? A quick rescan when the window gets the focus back, if the profile waits for items. */
+async function checkWanted() {
+  const before = (S.state && S.state.active && S.state.active.wanted) || [];
+  if (!before.length || isDirty() || S.checkingWanted || !$('#loading').hidden) return;
+  S.checkingWanted = true;
+  try {
+    const st = await api(wl.scan, { workshop: false });
+    const still = new Set(((st.active && st.active.wanted) || []).map((w) => w.workshopId));
+    const arrived = before.filter((w) => !still.has(w.workshopId));
+    if (!arrived.length || isDirty()) return;
+    applyState(st);
+    toast(`Steam downloaded ${arrived.length === 1 ? `<b>${esc(arrived[0].title || arrived[0].workshopId)}</b>` : `${arrived.length} mods of this profile`}: enabled. Save the profile to keep it.`);
+  } catch (e) {
+    console.error(e);
+  } finally {
+    S.checkingWanted = false;
+  }
 }
 
 function applyFix(fix) {
@@ -1257,11 +1319,6 @@ async function bisectGuard() {
   return go === 'go';
 }
 
-/** Enabled mods that are not installed, each with a button to its Workshop page. */
-function missingListHtml(list) {
-  return `<div class="missing-list">${list.map((m) => `<div><span>${esc(m.title || m.pack)}${m.title ? `<br><span class="muted mono">${esc(m.pack)}</span>` : ''}</span>${m.workshopId ? `<button class="btn ghost sm" data-ws="${esc(m.workshopId)}">Workshop ↗</button>` : '<span class="muted">no Workshop id</span>'}</div>`).join('')}</div>`;
-}
-
 /** One muted line under a save: how many mods it records and with which game version. */
 function saveModsLine(fm) {
   if (!fm) return '';
@@ -1446,15 +1503,60 @@ async function profileAction(act) {
       const names = r.imported.map((x) => `<b>${esc(x.name)}</b>`).join(', ');
       if (!missing.length) { toast(`Imported ${names}.`); return; }
       const seen = new Set();
-      const uniq = missing.filter((m) => !seen.has(m.pack.toLowerCase()) && seen.add(m.pack.toLowerCase()));
+      const uniq = missing.filter((m) => { const k = m.pack ? m.pack.toLowerCase() : `#${m.workshopId}`; return !seen.has(k) && seen.add(k); });
       await dialog({
         title: 'Imported, but <span class="serif">mods are missing</span>',
         body: `<p>Imported ${names}. ${uniq.length} enabled mod${uniq.length > 1 ? 's are' : ' is'} not installed on this PC. They stay in the profile but are left out of used_mods.txt until you subscribe to them.</p>
           ${missingListHtml(uniq)}`,
         buttons: [{ label: 'Close', kind: 'primary', value: null }],
       });
+    } else if (act === 'collection') {
+      if (!(await guardUnsaved())) return;
+      await importCollection();
     }
   } catch (e) { fail(e); }
+}
+
+async function importCollection() {
+  const input = await dialog({
+    title: 'Import a Workshop <span class="serif">collection</span>',
+    body: `<p>Paste the link of a Steam Workshop collection (or its id). Warloader3 makes a new profile with its mods: the ones you have are enabled, the others are enabled as soon as Steam has downloaded them.</p>
+      <label class="eyebrow" for="dlgInput">Collection link or id</label><input type="text" id="dlgInput" placeholder="https://steamcommunity.com/sharedfiles/filedetails/?id=…" spellcheck="false">
+      <p class="muted">Only the collection's id is sent to Steam's public Web API.</p>`,
+    buttons: [
+      { label: 'Cancel', value: null },
+      { label: 'Import', kind: 'primary', value: (d) => $('#dlgInput', d).value.trim() || null },
+    ],
+  });
+  if (!input) return;
+  const loading = $('#loading');
+  $('#loadingLabel').textContent = 'Reading the collection from the Workshop…';
+  loading.classList.remove('done');
+  loading.hidden = false;
+  let r;
+  try {
+    r = await api(wl.importCollection, input);
+  } finally {
+    loading.classList.add('done');
+    setTimeout(() => (loading.hidden = true), 320);
+  }
+  applyState(r.state);
+  const c = r.collection;
+  const parts = [`<p>Profile <b>${esc(r.name)}</b> made from <b>${esc(c.title || `collection ${c.id}`)}</b>: ${c.items} item${c.items === 1 ? '' : 's'}${c.nested ? ` (with ${c.nested} nested collection${c.nested === 1 ? '' : 's'})` : ''}, ${r.installed} pack${r.installed === 1 ? '' : 's'} installed and enabled. Auto-sort puts them in the recommended order.</p>`];
+  if (r.missing.length) {
+    parts.push(`<p>${r.missing.length} item${r.missing.length === 1 ? ' is' : 's are'} not subscribed. Subscribe to all of them at once on the collection's page in Steam (<i>Subscribe to all</i>), or one by one below. When you come back to Warloader3, it enables every mod Steam has downloaded.</p>${missingListHtml(r.missing)}`);
+  }
+  if (r.unavailable.length) {
+    parts.push(`<p class="muted">Left out: ${r.unavailable.map((u) => `${esc(u.title || u.workshopId)} (${esc(u.reason)})`).join(', ')}.</p>`);
+  }
+  const open = await dialog({
+    title: r.missing.length ? 'Imported, <span class="serif">subscribe to the rest</span>' : 'Collection <span class="serif">imported</span>',
+    body: parts.join(''),
+    buttons: r.missing.length
+      ? [{ label: 'Close', value: null }, { label: 'Open the collection in Steam ↗', kind: 'primary', value: 'steam' }]
+      : [{ label: 'Close', kind: 'primary', value: null }],
+  });
+  if (open === 'steam') await api(wl.openSteamPage, c.id).catch(fail);
 }
 
 // ---------- crash hunt ----------
@@ -2096,8 +2198,13 @@ function wire() {
     if (a) { ev.preventDefault(); showView(a.dataset.goto); return; }
     // Workshop links outside the mod table (dialogs); the table handles its own.
     const ws = ev.target.closest('[data-ws]');
-    if (ws && !ws.closest('#modsBody')) { ev.preventDefault(); api(wl.openWorkshop, ws.dataset.ws).catch(fail); }
+    if (ws && !ws.closest('#modsBody')) { ev.preventDefault(); api(wl.openWorkshop, ws.dataset.ws).catch(fail); return; }
+    const st = ev.target.closest('[data-steam]');
+    if (st) { ev.preventDefault(); api(wl.openSteamPage, st.dataset.steam).catch(fail); return; }
+    const sr = ev.target.closest('[data-wssearch]');
+    if (sr) { ev.preventDefault(); api(wl.workshopSearch, sr.dataset.wssearch).catch(fail); }
   });
+  window.addEventListener('focus', () => { checkWanted(); });
   $('#search').oninput = (ev) => { S.search = ev.target.value; renderMods(); };
   $('#statusFilters').onclick = (ev) => {
     const b = ev.target.closest('[data-status]');
@@ -2221,6 +2328,9 @@ function wire() {
   $('#issuesList').onclick = (ev) => {
     const f = ev.target.closest('[data-fix]');
     if (f) { applyFix(S.analysis.issues[Number(f.dataset.fix)].fix); return; }
+    const fg = ev.target.closest('[data-forget]');
+    if (fg) { forgetWanted(fg.dataset.forget).catch(fail); return; }
+    if (ev.target.closest('[data-wantedlist]')) { showWanted().catch(fail); return; }
     const s = ev.target.closest('[data-show]');
     if (s) {
       showView('mods');

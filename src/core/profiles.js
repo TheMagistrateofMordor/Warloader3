@@ -61,7 +61,11 @@ class Store {
     const clean = String(name || '').trim();
     if (!clean) throw new Error('Profile name is empty');
     const prev = this.state.profiles[clean] || { createdAt: Date.now(), knownGood: null, autoSort: true };
-    this.state.profiles[clean] = { ...prev, ...extra, entries: normalizeEntries(entries), updatedAt: Date.now() };
+    const p = { ...prev, ...extra, entries: normalizeEntries(entries), updatedAt: Date.now() };
+    const wanted = settleWanted(p.wanted, p.entries);
+    if (wanted.length) p.wanted = wanted;
+    else delete p.wanted;
+    this.state.profiles[clean] = p;
     if (!this.state.activeProfile) this.state.activeProfile = clean;
     this.save();
     return clean;
@@ -96,6 +100,16 @@ class Store {
     this.save();
   }
 
+  /** Stop waiting for a Workshop item of a profile (the user does not want to subscribe to it). */
+  forgetWanted(name, workshopId) {
+    const p = this.state.profiles[name];
+    if (!p) throw new Error(`No profile named ${name}`);
+    const wanted = normalizeWanted(p.wanted).filter((w) => w.workshopId !== String(workshopId));
+    if (wanted.length) p.wanted = wanted;
+    else delete p.wanted;
+    this.save();
+  }
+
   setBisect(b) {
     this.state.bisect = b;
     this.save();
@@ -125,8 +139,10 @@ function normalizeEntries(entries) {
 /**
  * Bring a profile in line with what is installed: keep its order, add newly installed mods
  * (disabled, at the end, alphabetical) and fill in workshop ids. Missing packs stay listed.
+ * Newly installed mods whose Workshop id the profile still wants (see normalizeWanted) are added enabled.
  */
-function reconcile(entries, mods) {
+function reconcile(entries, mods, wanted = []) {
+  const want = new Set((wanted || []).map((w) => String(w.workshopId)));
   const byKey = new Map(mods.filter((m) => m.pack).map((m) => [m.key, m]));
   const out = normalizeEntries(entries).map((e) => {
     const m = byKey.get(e.pack.toLowerCase());
@@ -136,8 +152,36 @@ function reconcile(entries, mods) {
   const added = mods
     .filter((m) => m.pack && !have.has(m.key))
     .sort((a, b) => compareNames(a.pack, b.pack))
-    .map((m) => ({ pack: m.pack, enabled: false, workshopId: m.workshopId || null, isNew: true }));
+    .map((m) => ({ pack: m.pack, enabled: !!(m.workshopId && want.has(m.workshopId)), workshopId: m.workshopId || null, isNew: true }));
   return out.concat(added);
+}
+
+/**
+ * Workshop items a profile wants but that are not installed yet (from a Workshop collection):
+ * [{ workshopId, title }]. They have no pack name until Steam has downloaded them.
+ */
+function normalizeWanted(wanted) {
+  const seen = new Set();
+  const out = [];
+  for (const w of wanted || []) {
+    const id = w && /^\d+$/.test(String(w.workshopId)) ? String(w.workshopId) : null;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ workshopId: id, title: w.title ? String(w.title) : null });
+  }
+  return out;
+}
+
+/** The wanted items that no installed mod provides yet. */
+function pendingWanted(wanted, mods) {
+  const have = new Set((mods || []).filter((m) => m.pack && m.workshopId).map((m) => String(m.workshopId)));
+  return normalizeWanted(wanted).filter((w) => !have.has(w.workshopId));
+}
+
+/** Wanted items left after saving entries: an item is settled once one of its packs is in the profile. */
+function settleWanted(wanted, entries) {
+  const listed = new Set(normalizeEntries(entries).map((e) => e.workshopId).filter(Boolean).map(String));
+  return normalizeWanted(wanted).filter((w) => !listed.has(w.workshopId));
 }
 
 /** Order the game's own launcher uses: case-insensitive, by character code ("!" sorts first). */
@@ -170,4 +214,4 @@ function usageByPack(profiles) {
   return out;
 }
 
-module.exports = { Store, reconcile, fromUsedMods, compareNames, normalizeEntries, usageByPack, DEFAULT_SETTINGS };
+module.exports = { Store, reconcile, fromUsedMods, compareNames, normalizeEntries, usageByPack, normalizeWanted, pendingWanted, settleWanted, DEFAULT_SETTINGS };

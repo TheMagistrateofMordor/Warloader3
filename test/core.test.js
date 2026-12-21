@@ -818,3 +818,122 @@ test('save mod list: errors for files that are no save, saves without history, a
   fs.utimesSync(file, new Date(), new Date(Date.now() + 5000));
   assert.notStrictEqual(cache.get(file), a, 'a changed file is read again');
 });
+
+test('Workshop links: id from a link, an id or a steam:// url', () => {
+  const { parseWorkshopRef } = require('../src/core/workshop');
+  assert.equal(parseWorkshopRef('https://steamcommunity.com/sharedfiles/filedetails/?id=2792795917'), '2792795917');
+  assert.equal(parseWorkshopRef('https://steamcommunity.com/workshop/filedetails/?l=german&id=123456&searchtext='), '123456');
+  assert.equal(parseWorkshopRef('  2792795917 '), '2792795917');
+  assert.equal(parseWorkshopRef('steam://url/CommunityFilePage/987654'), '987654');
+  assert.equal(parseWorkshopRef('https://steamcommunity.com/id/someone'), null);
+  assert.equal(parseWorkshopRef(''), null);
+});
+
+/** Fake Steam Web API: collections = { id: [[childId, filetype], ...] }, items = { id: { title, app } }. */
+function fakeSteam(collections, items) {
+  const calls = [];
+  const impl = async (url, { body }) => {
+    const ids = [...body.entries()].filter(([k]) => k.startsWith('publishedfileids')).map(([, v]) => v);
+    calls.push({ api: /Collection/.test(url) ? 'collection' : 'details', ids });
+    const json = /Collection/.test(url)
+      ? { response: { collectiondetails: ids.map((id) => (collections[id]
+        ? { publishedfileid: id, result: 1, children: collections[id].map(([c, t], i) => ({ publishedfileid: c, sortorder: collections[id].length - i, filetype: t })) }
+        : { publishedfileid: id, result: 9 })) } }
+      : { response: { publishedfiledetails: ids.map((id) => (items[id]
+        ? { publishedfileid: id, result: 1, title: items[id].title, consumer_app_id: items[id].app || 1142710, tags: [] }
+        : { publishedfileid: id, result: 9 })) } };
+    return { ok: true, json: async () => json };
+  };
+  return { impl, calls };
+}
+
+test('Workshop collection: order, nested collections, single mods and other games', async () => {
+  const { fetchCollection } = require('../src/core/workshop');
+  // sortorder is the reverse of the listed order here, so the result must follow sortorder
+  const steamApi = fakeSteam(
+    { 100: [['3', 0], ['200', 2], ['1', 0]], 200: [['4', 0], ['1', 0], ['100', 2]] },
+    { 100: { title: 'My pack' }, 200: { title: 'Sub' }, 1: { title: 'One' }, 3: { title: 'Three' }, 4: { title: 'Four' }, 7: { title: 'A mod' }, 8: { title: 'Rimworld thing', app: 294100 } },
+  );
+  const c = await fetchCollection('100', steamApi.impl);
+  assert.deepEqual(c.items, ['1', '4', '3']); // 200's own order: 100 (seen), 1 (seen), 4
+  assert.deepEqual(c.collections, ['200']);
+  assert.equal(c.title, 'My pack');
+  assert.equal(c.details['4'].title, 'Four');
+  assert.equal(c.details['4'].appId, 1142710);
+  await assert.rejects(fetchCollection('7', steamApi.impl), /A mod is a single mod/);
+  await assert.rejects(fetchCollection('8', steamApi.impl), /not a Total War: WARHAMMER III item/);
+  await assert.rejects(fetchCollection('9', steamApi.impl), /does not exist or is private/);
+});
+
+test('profile from a collection: installed enabled, the rest wanted until Steam downloads it', () => {
+  const io = require('../src/core/profileio');
+  const { reconcile: rec, pendingWanted, settleWanted, Store } = require('../src/core/profiles');
+  const mods = [
+    { key: 'a.pack', pack: 'a.pack', workshopId: '1' },
+    { key: 'a_extra.pack', pack: 'a_extra.pack', workshopId: '1' },
+    { key: 'z.pack', pack: 'z.pack', workshopId: '9' },
+  ];
+  const collection = {
+    items: ['2', '1', '3', '4'],
+    details: { 1: { result: 1, title: 'A' }, 2: { result: 1, title: 'B', appId: 1142710 }, 3: { result: 9 }, 4: { result: 1, title: 'Other game', appId: 294100 } },
+  };
+  const built = io.fromCollection(collection, mods, 1142710);
+  assert.deepEqual(built.entries, [{ pack: 'a.pack', enabled: true, workshopId: '1' }, { pack: 'a_extra.pack', enabled: true, workshopId: '1' }]);
+  assert.deepEqual(built.wanted, [{ workshopId: '2', title: 'B' }]);
+  assert.deepEqual(built.unavailable.map((u) => [u.workshopId, u.reason]), [['3', 'removed or private'], ['4', 'for another game']]);
+  // not in the collection: added disabled, as always
+  const entries = rec(built.entries, mods, built.wanted);
+  assert.deepEqual(entries.map((e) => [e.pack, e.enabled]), [['a.pack', true], ['a_extra.pack', true], ['z.pack', false]]);
+  // Steam downloads B: it is added enabled
+  const later = mods.concat([{ key: 'b.pack', pack: 'b.pack', workshopId: '2' }]);
+  const now = rec(entries, later, built.wanted);
+  assert.deepEqual(now.find((e) => e.pack === 'b.pack'), { pack: 'b.pack', enabled: true, workshopId: '2', isNew: true });
+  assert.deepEqual(pendingWanted(built.wanted, mods), [{ workshopId: '2', title: 'B' }]);
+  assert.deepEqual(pendingWanted(built.wanted, later), []);
+  assert.deepEqual(settleWanted(built.wanted, now), []);
+  assert.deepEqual(io.missingWanted(built.wanted, mods), [{ pack: null, workshopId: '2', title: 'B' }]);
+
+  // the store keeps wanted items until a saved profile lists one of their packs
+  const dir = fs.mkdtempSync(path.join(tmp, 'store-'));
+  const store = new Store(dir);
+  store.upsertProfile('Coll', entries, { wanted: built.wanted.concat([{ workshopId: '5', title: 'E' }, { workshopId: 'x' }]) });
+  assert.deepEqual(store.state.profiles.Coll.wanted.map((w) => w.workshopId), ['2', '5']);
+  store.upsertProfile('Coll', now);
+  assert.deepEqual(store.state.profiles.Coll.wanted.map((w) => w.workshopId), ['5']);
+  store.forgetWanted('Coll', '5');
+  assert.equal(store.state.profiles.Coll.wanted, undefined);
+
+  // wanted items travel with an exported profile
+  const one = io.exportOne('Coll', { entries, wanted: built.wanted }, mods, new Date(0));
+  assert.deepEqual(one.wanted, [{ workshopId: '2', title: 'B' }]);
+  assert.deepEqual(io.parseImport('c.json', JSON.stringify(one))[0].wanted, [{ workshopId: '2', title: 'B' }]);
+  assert.equal(io.exportOne('X', { entries }, mods).wanted, undefined);
+});
+
+test('analysis: not subscribed items and Workshop links on missing mods', () => {
+  const { searchText } = require('../src/core/analysis');
+  const order = [{ pack: '!patch.pack', enabled: true }, { pack: 'ghost.pack', enabled: true, workshopId: '55' }, { pack: 'lost.pack', enabled: true }];
+  const scanNoBase = { ...scan, mods: mods.filter((m) => m.pack !== 'base.pack') };
+  const a = analyze(scanNoBase, order, { wanted: [{ workshopId: '77', title: 'Wanted mod' }, { workshopId: '2', title: 'Installed already' }] });
+  const ns = a.issues.filter((i) => i.code === 'NOT_SUBSCRIBED');
+  assert.equal(ns.length, 1);
+  assert.deepEqual(ns[0].link, { kind: 'workshop', id: '77' });
+  assert.equal(ns[0].wanted, '77');
+  assert.equal(ns[0].severity, 'warn');
+  const miss = (p) => a.issues.find((i) => i.code === 'MISSING_PACK' && i.mod === p);
+  assert.deepEqual(miss('ghost.pack').link, { kind: 'workshop', id: '55' });
+  assert.deepEqual(miss('lost.pack').link, { kind: 'search', text: 'lost' });
+  const dep = a.issues.find((i) => i.code === 'MISSING_DEPENDENCY');
+  assert.deepEqual(dep.link, { kind: 'search', text: 'base' });
+  // an installed but disabled dependency gets the enable fix, no search
+  const b = analyze(scan, [{ pack: '!patch.pack', enabled: true }, { pack: 'base.pack', enabled: false }]);
+  assert.equal(b.issues.find((i) => i.code === 'MISSING_DEPENDENCY').link, undefined);
+  assert.equal(searchText('!!my_cool_mod__v2.pack'), 'my cool mod v2');
+  // a whole collection: one issue, linked to the collection
+  const many = Array.from({ length: 8 }, (_, i) => ({ workshopId: String(500 + i) }));
+  const c = analyze(scan, [], { wanted: many, collectionId: '900' }).issues.filter((i) => i.code === 'NOT_SUBSCRIBED');
+  assert.equal(c.length, 1);
+  assert.equal(c[0].wantedList, 8);
+  assert.deepEqual(c[0].link, { kind: 'workshop', id: '900' });
+  assert.match(c[0].detail, /Subscribe to all/);
+});

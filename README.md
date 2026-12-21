@@ -14,6 +14,7 @@ Warloader3 reads your installation directly (packs, Workshop folders, Steam's ow
 - On first start your current `used_mods.txt` is imported as the profile *Imported*, so nothing is lost.
 - New / duplicate / rename / delete.
 - **Export and import**: one profile or all of them as a JSON file (load order, pins, Workshop ids and titles), or import any `used_mods.txt`. Importing on another PC lists the enabled mods that are not installed there, each with a button to its Workshop page.
+- **Import a Workshop collection**: paste the link of a Steam Workshop collection (nested collections included) and get a profile with its mods. The ones you have are enabled; the others are remembered and enabled as soon as Steam has downloaded them (Warloader3 rescans when you come back to its window). *Open the collection in Steam* takes you to the page with *Subscribe to all*. Removed or private items are reported and left out.
 - Newly installed mods are added to every profile as disabled and marked **NEW**.
 
 **Load order**
@@ -38,8 +39,9 @@ Warloader3 reads your installation directly (packs, Workshop folders, Steam's ow
 
 | Check | Severity |
 |---|---|
-| Enabled pack missing on disk (unsubscribed / deleted Workshop item). This one crashes the game a few seconds after start; Warloader3 never writes such a pack to `used_mods.txt` | error |
-| Declared dependency (from the pack header) not installed or not enabled, with a one-click fix | error |
+| Enabled pack missing on disk (unsubscribed / deleted Workshop item). This one crashes the game a few seconds after start; Warloader3 never writes such a pack to `used_mods.txt`. Buttons open the item in Steam to subscribe again, or search the Workshop for the pack | error |
+| Declared dependency (from the pack header) not installed or not enabled, with a one-click fix (enable it, or search the Workshop for it) | error |
+| Workshop items of the profile (from a collection) that are not subscribed yet, with buttons to open them in Steam | warning |
 | Unreadable / corrupt pack | error |
 | **Outdated DB tables**: a mod's table version is lower than the game's own (built by scanning the vanilla packs) | warning |
 | Patch / compat mod enabled while its base mod is off (dependency + name heuristics) | warning |
@@ -53,7 +55,7 @@ Warloader3 reads your installation directly (packs, Workshop folders, Steam's ow
 
 **Overwrite conflicts**: every file that exists in more than one enabled pack, grouped by pair (*winner › loser*), split into DB, script, UI, text, audio and art, with the full file list. The winner follows the game's real load order.
 
-**Workshop categories**: titles, tags (Battle, Campaign, Compilation, Graphical, Overhaul, UI, Units, …) and update times come from Steam's public Web API (`ISteamRemoteStorage/GetPublishedFileDetails`, no key, only Workshop ids are sent; cached for 12 h). Filter on category, enabled/disabled, problems, new, recently updated; search by name, pack or id. Mods without Workshop data get a category guessed from their contents (dashed label), and you can set your own categories and notes per mod.
+**Workshop categories**: titles, tags (Battle, Campaign, Compilation, Graphical, Overhaul, UI, Units, …) and update times come from Steam's public Web API (`ISteamRemoteStorage/GetPublishedFileDetails`, no key, only Workshop ids are sent; cached for 12 h). Collections are read with `ISteamRemoteStorage/GetCollectionDetails` the same way. Filter on category, enabled/disabled, problems, new, recently updated; search by name, pack or id. Mods without Workshop data get a category guessed from their contents (dashed label), and you can set your own categories and notes per mod.
 
 **Before you play**
 - **Continue campaign**: starts the game straight into your newest save (or any save from *History & saves*), the way CA's launcher does it (`game_startup_mode campaign_load "<save>"`). When that save was made with other mods than the profile has now, you are warned first and can switch to exactly the save's mod set. Saves made during a crash-bisect test are flagged. With the *Steam* launch method the save name must not contain spaces (Steam cannot pass them on); the default Proton method has no such limit.
@@ -162,7 +164,7 @@ Ideas for next versions, roughly by value:
 
 1. **Call stacks in signatures.** Walk the crashing thread's stack (with the game's unwind data) so crashes outside every module can be told apart by where they were called from.
 2. **Row-level DB conflicts.** Today conflicts are file-level. With RPFM schemas, detect the same primary key in different table files (the silent kind of conflict).
-3. **Workshop actions.** Open/subscribe missing dependencies straight from the issue, read *Required items* of each Workshop item, import a Workshop collection as a profile.
+3. **Workshop required items.** Read the *Required items* of each Workshop item, so a missing dependency links to the exact item instead of a search. The public Web API without a key does not return them (`IPublishedFileService/GetDetails` needs a key), so this needs the item page or a user-supplied key.
 4. **Log viewer.** `lua_mod_log.txt`, script error logs and mod logs in the game folder, filtered per mod, plus `modified.log` versus the profile ("the game did not load X").
 5. **Pack inspector.** Browse a pack's files, table versions and scripts; open in RPFM.
 6. **Native-code allowlist.** Per mod approve or block DLL-loading scripts; offer to remove orphaned DLLs from the game folder (with confirmation).
@@ -199,6 +201,8 @@ Warloader3 schrijft `used_mods.txt` zelf, met een back-up van het vorige bestand
 **De lijst sorteren en opruimen**: klik op een kolomkop (aan/uit, naam, Workshop-ID, categorie, grootte, datum, status) om daarop te sorteren, nog een keer om om te draaien; `#` zet de laadvolgorde terug. Met de rechtermuisknop op een mod zet je hem aan of uit, verplaats je hem, kopieer je de Workshop-link, zet je uitgeschakelde afhankelijkheden aan of probeer je *alleen deze mod* (met `Ctrl+Z` terug). Het filter *Unused in all profiles* toont mods die in geen enkel profiel aan staan, *Large* de packs van 500 MB en meer. *Copy list* kopieert je actieve mods met Workshop-links, handig om een mod-set voor multiplayer te delen.
 
 **Profielen exporteren en importeren**: één profiel of alle profielen als JSON-bestand, of een willekeurige `used_mods.txt`. Op een andere pc zie je welke mods daar nog ontbreken, met een knop naar hun Workshop-pagina.
+
+**Workshop-collectie importeren**: plak de link van een Steam Workshop-collectie en je krijgt een profiel met die mods. Wat je al hebt staat meteen aan; de rest onthoudt Warloader3 en zet hij aan zodra Steam het gedownload heeft. Met *Open the collection in Steam* abonneer je je in één keer op alles (*Subscribe to all*). Bij een ontbrekende mod of afhankelijkheid open je het item direct in Steam, of zoek je het pack op in de Workshop.
 
 Installeren op Arch (vanuit een lokale kopie van de repo): `packaging/build-arch-package.sh` en daarna `sudo pacman -U dist/warloader3-*.pkg.tar.zst`. Of het AppImage uit `npm run dist`. Vanaf de broncode: `npm install && npm start`.
 
